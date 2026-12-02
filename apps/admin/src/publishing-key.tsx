@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { createPublishingKey } from "./api";
 import { Modal } from "./modal";
+import { copyText } from "./clipboard";
 import { defaultPublishingScopes, publishingScopeNames } from "../../../packages/shared/src/publishing";
 import type { PublishingKey } from "../../../packages/shared/src/publishing";
 
@@ -16,24 +17,7 @@ export function PublishingKeyDialog({ close }: { close: () => void }) {
     codeField = useRef<HTMLTextAreaElement>(null);
   const copy = async () => {
     if (!key) return;
-    let copied = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(key.code);
-        copied = true;
-      }
-    } catch {
-      /* HTTP and denied clipboard access use the selection fallback. */
-    }
-    if (!copied) {
-      codeField.current?.focus();
-      codeField.current?.select();
-      try {
-        copied = document.execCommand("copy");
-      } catch {
-        /* Leave selected for manual copy. */
-      }
-    }
+    const copied = await copyText(key.code, codeField.current);
     setNotice(copied ? "已复制授权码。" : "已选中授权码，请按 Ctrl+C 或长按复制。");
   };
   return (

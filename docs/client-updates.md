@@ -10,7 +10,9 @@ Codexer Agent 和 Codexer Control 从当前登录的 Relay 获取各自的客户
 
 Windows Agent 分为安装版和便携版；macOS Agent/Control 分为 Apple Silicon 和 Intel；Windows Control 使用原生安装包；Android 使用 APK。不同目标分别发布，安装包最多 512 MiB。服务器流式保存并计算 SHA-256，校验文件格式后原子替换版本元数据；失败时上一版继续可用。客户端包位于 Relay 数据目录的 `client-releases`，备份时一并保留。
 
-“安装包管理”展示全部当前发布和历史安装包，包括平台、文件名、版本/构建号、大小、上传时间、SHA-256 与说明，并统计数量和总占用；可按平台及当前/历史状态筛选。成功发布新包后保留上一版为历史，历史包不继续提供客户端更新或下载。升级时纳入原有当前发布，先前已自动删除的旧包无法恢复。
+“安装包管理”展示全部当前发布和历史安装包，包括平台、文件名、版本/构建号、大小、上传时间、SHA-256 与说明，并统计数量和总占用。可按平台及当前/历史状态筛选。成功发布新包后保留上一版，客户端更新只读取当前发布。先前已自动删除的旧包无法恢复。
+
+从服务器 0.3.80 起，当前包和历史包均可通过「下载」保存，或用「复制链接」分享。持有链接即可免登录下载对应的固定版本。链接在上传新版本及重启后仍可使用，删除对应安装包即失效。迁移服务器时随 `client-releases` 目录保留链接签名密钥。
 
 删除前显示确认，确认后移除服务器文件并释放空间。删除历史包不影响当前发布；删除当前发布会同时停止该平台的更新和下载，不自动回退到历史版本，已安装客户端仍可使用。正在下载的包暂不能删除；上传和删除互斥，失败可重试。客户端版本目录与旧的手动下载目录独立，旧入口仍只保留最近上传的一包。
 
@@ -26,12 +28,13 @@ Windows Agent 便携版下载后打开文件所在目录，需退出旧版并手
 
 ## API
 
-- `GET /v1/admin/client-releases`：管理员读取当前目标映射 `releases` 和包含历史的安装包列表 `packages`。
+- `GET /v1/admin/client-releases`：读取当前目标映射 `releases` 和包含历史的安装包列表 `packages`。管理员会话还可读取按安装包 ID 索引的 `downloadTokens`。
 - `PUT /v1/admin/client-releases/{target}?name=...&version=...&buildNumber=...&notes=...`：管理员上传原始二进制包；说明最多 2000 字符。
 - `PATCH /v1/admin/client-releases/{target}/{releaseId}`：管理员修正已有包元数据，JSON 为 `{version, buildNumber, expectedVersion, expectedBuildNumber}`；后两项填写编辑前的值。版本为三段数字，构建号为 0–2147483647 的整数，Android 至少为 1。当前/历史状态不变。已删除或目标不匹配返回 404；有上传/修改/删除或原值已变化返回 409；写盘失败返回 500 并保留原记录。
 - `DELETE /v1/admin/client-releases/{target}/{releaseId}`：管理员删除指定安装包；删除当前版同时撤下该目标。目标/ID 不匹配或已删除返回 404，正在下载或上传返回 409。
 - `GET /v1/client-releases/{target}`：读取 `{release: null | metadata}`。
 - `GET /v1/client-releases/{target}/{releaseId}/download`：按不可变发布 ID 下载；支持 Range。被替换的旧发布返回不可用，客户端重新检查后重试。
+- `GET /v1/client-package-downloads/{target}/{releaseId}/{token}` 下载链接绑定指定安装包。支持匿名 GET、HEAD 和 Range，链接校验失败或包已删除时返回 404。
 
 客户端接口需要控制会话，或带 `x-device-id` 的 Agent 设备会话；下载链接不包含凭据。桌面下载拒绝重定向，分块检查大小和 SHA-256，打开安装包前再次验证缓存。客户端版本、平台、包名、发布 ID、大小与哈希一起验证，切换账号和取消下载均使旧任务失效。
 

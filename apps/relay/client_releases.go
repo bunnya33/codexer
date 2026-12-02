@@ -3,6 +3,7 @@ package relay
 import (
 	"archive/zip"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"debug/pe"
 	"encoding/hex"
@@ -42,13 +43,14 @@ type clientRelease struct {
 	UploadedAt  int64  `json:"uploadedAt"`
 }
 type clientReleaseStore struct {
-	mu        sync.RWMutex
-	upload    sync.Mutex
-	directory string
-	temporary bool
-	latest    map[string]*clientRelease
-	releases  map[string]*clientRelease
-	downloads map[string]int
+	mu          sync.RWMutex
+	upload      sync.Mutex
+	directory   string
+	temporary   bool
+	downloadKey string
+	latest      map[string]*clientRelease
+	releases    map[string]*clientRelease
+	downloads   map[string]int
 }
 
 func validClientRelease(v *clientRelease) bool {
@@ -117,6 +119,18 @@ func newClientReleaseStore(directory string) (*clientReleaseStore, error) {
 		}
 		u.releases[v.ID] = v
 	}
+	keyPath := filepath.Join(directory, "download-key.json")
+	keyData, err := os.ReadFile(keyPath)
+	if os.IsNotExist(err) {
+		u.downloadKey = token(32)
+		if err := AtomicJSON(keyPath, u.downloadKey, 0600); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	} else if json.Unmarshal(keyData, &u.downloadKey) != nil || len(u.downloadKey) != 43 {
+		return nil, errors.New("invalid-client-download-key")
+	}
 	return u, nil
 }
 func (u *clientReleaseStore) close() {
@@ -134,6 +148,48 @@ func (u *clientReleaseStore) current(target string) *clientRelease {
 	copy := *v
 	return &copy
 }
+
+func (u *clientReleaseStore) downloadToken(target, id string) string {
+	mac := hmac.New(sha256.New, []byte(u.downloadKey))
+	_, _ = io.WriteString(mac, target+"/"+id)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (u *clientReleaseStore) serveDownload(w http.ResponseWriter, r *http.Request, allowHistory bool) bool {
+	target, id := r.PathValue("target"), r.PathValue("releaseId")
+	u.mu.Lock()
+	release := u.latest[target]
+	if allowHistory {
+		release = u.releases[id]
+	}
+	if release == nil || release.ID != id || release.Target != target {
+		u.mu.Unlock()
+		return false
+	}
+	file, err := os.Open(filepath.Join(u.directory, release.ID))
+	if err != nil {
+		u.mu.Unlock()
+		return false
+	}
+	u.downloads[id]++
+	u.mu.Unlock()
+	defer func() {
+		file.Close()
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		u.downloads[id]--
+		if u.downloads[id] == 0 {
+			delete(u.downloads, id)
+		}
+	}()
+	downloadHeaders(w)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("ETag", `"`+release.SHA256+`"`)
+	w.Header().Set("Content-Disposition", `attachment; filename*=UTF-8''`+strings.ReplaceAll(url.PathEscape(release.Name), "'", "%27"))
+	http.ServeContent(w, r, release.Name, time.UnixMilli(release.UploadedAt), file)
+	return true
+}
+
 func (s *Server) clientReleasePrincipal(r *http.Request) *Principal {
 	value := r.Header.Get("Authorization")
 	if !strings.HasPrefix(value, "Bearer ") {
@@ -193,7 +249,15 @@ func (s *Server) clientReleaseRoutes() {
 			}
 			return packages[i].UploadedAt > packages[j].UploadedAt
 		})
-		return M{"releases": result, "packages": packages}
+		response := M{"releases": result, "packages": packages}
+		if p.Grant == "" {
+			tokens := make(map[string]string, len(packages))
+			for _, v := range packages {
+				tokens[v.ID] = u.downloadToken(v.Target, v.ID)
+			}
+			response["downloadTokens"] = tokens
+		}
+		return response
 	})
 	s.route("PATCH /v1/admin/client-releases/{target}/{releaseId}", "admin", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 		m := body(r)
@@ -400,34 +464,19 @@ func (s *Server) clientReleaseRoutes() {
 	})
 	s.route("GET /v1/client-releases/{target}/{releaseId}/download", "", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 		s.clientReleasePrincipal(r)
-		u := s.clientReleases
-		u.mu.Lock()
-		v := u.latest[r.PathValue("target")]
-		if v == nil || v.ID != r.PathValue("releaseId") {
-			u.mu.Unlock()
+		if !s.clientReleases.serveDownload(w, r, false) {
 			fail(404, "client-release-unavailable")
 		}
-		file, err := os.Open(filepath.Join(u.directory, v.ID))
-		if err != nil {
-			u.mu.Unlock()
-			fail(404, "client-release-unavailable")
-		}
-		u.downloads[v.ID]++
-		u.mu.Unlock()
-		defer func() {
-			file.Close()
-			u.mu.Lock()
-			u.downloads[v.ID]--
-			if u.downloads[v.ID] == 0 {
-				delete(u.downloads, v.ID)
-			}
-			u.mu.Unlock()
-		}()
+		return nil
+	})
+	s.route("GET /v1/client-package-downloads/{target}/{releaseId}/{token}", "", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 		downloadHeaders(w)
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("ETag", `"`+v.SHA256+`"`)
-		w.Header().Set("Content-Disposition", `attachment; filename*=UTF-8''`+strings.ReplaceAll(url.PathEscape(v.Name), "'", "%27"))
-		http.ServeContent(w, r, v.Name, time.UnixMilli(v.UploadedAt), file)
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		u := s.clientReleases
+		expected := u.downloadToken(r.PathValue("target"), r.PathValue("releaseId"))
+		if !hmac.Equal([]byte(r.PathValue("token")), []byte(expected)) || !u.serveDownload(w, r, true) {
+			http.Error(w, "下载链接无效或安装包已删除", http.StatusNotFound)
+		}
 		return nil
 	})
 }

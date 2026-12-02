@@ -6,8 +6,9 @@ import {
 import type { ClientRelease, ClientTarget } from "../../../packages/shared/src/client-release";
 import * as api from "./api";
 import { Modal } from "./modal";
-import { Pencil, RefreshCw, Trash2 } from "lucide-react";
+import { Copy, Download, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { installerVersionFromFilename } from "./installer-version";
+import { copyText } from "./clipboard";
 
 const formatSize = (bytes: number) =>
   `${(bytes / 1024 / 1024).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} MiB`;
@@ -15,6 +16,9 @@ const formatSize = (bytes: number) =>
 export function ClientReleases() {
   const [releases, setReleases] = useState<Record<string, ClientRelease>>({}),
     [packages, setPackages] = useState<ClientRelease[]>([]),
+    [downloadTokens, setDownloadTokens] = useState<Record<string, string>>({}),
+    [copiedPackage, setCopiedPackage] = useState(""),
+    [manualLink, setManualLink] = useState(""),
     [filter, setFilter] = useState("all"),
     [status, setStatus] = useState("all"),
     [deleting, setDeleting] = useState<ClientRelease | null>(null),
@@ -43,6 +47,7 @@ export function ClientReleases() {
       if (live.current) {
         setReleases(value.releases);
         setPackages(value.packages);
+        setDownloadTokens(value.downloadTokens);
       }
     } catch {
       if (live.current) setMessage("客户端版本读取失败，请重试");
@@ -139,6 +144,43 @@ export function ClientReleases() {
       task.current = null;
       if (live.current) setBusy(false);
     }
+  };
+  const downloadActions = (value: ClientRelease) => {
+    const token = downloadTokens[value.id];
+    if (!/^[a-f0-9]{64}$/.test(token ?? "")) return null;
+    const downloadUrl = new URL(
+      `/v1/client-package-downloads/${value.target}/${value.id}/${token}`,
+      window.location.origin,
+    ).href;
+    return (
+      <>
+        <a
+          className="package-download"
+          href={downloadUrl}
+          download={value.name}
+          aria-label={`下载 ${value.name} ${value.version}`}
+        >
+          <Download size={14} />
+          下载
+        </a>
+        <button
+          type="button"
+          aria-label={`复制下载链接 ${value.name} ${value.version}`}
+          onClick={async () => {
+            setCopiedPackage("");
+            const copied = await copyText(downloadUrl);
+            if (!live.current) return;
+            if (copied) setCopiedPackage(value.id);
+            else setManualLink(downloadUrl);
+          }}
+        >
+          <Copy size={14} />
+          <span aria-live="polite">
+            {copiedPackage === value.id ? "已复制" : "复制链接"}
+          </span>
+        </button>
+      </>
+    );
   };
   return (
     <>
@@ -239,6 +281,7 @@ export function ClientReleases() {
                   </td>
                   <td>
                     <div className="row-actions">
+                      {downloadActions(value)}
                       <button
                         aria-label={`修改版本信息 ${value.name} ${value.version}`}
                         disabled={busy || loading}
@@ -282,7 +325,7 @@ export function ClientReleases() {
         )}
         {!!message && <p role="status">{message}</p>}
         <p className="footnote">
-          新上传会将上一版保留为历史版本；历史版本不再向客户端提供更新。此前已自动清理的文件无法恢复。
+          当前版和历史版都可分享给他人免登录下载。删除安装包后，对应链接失效。
         </p>
       </section>
       <section className="card agent-installer">
@@ -468,6 +511,17 @@ export function ClientReleases() {
           文件名版本仅用于自动填写，请核对安装包实际版本；Android 沿用原应用 ID 和签名，并填写实际 versionCode。
         </p>
       </section>
+      {manualLink && (
+        <Modal title="下载链接" close={() => setManualLink("")}>
+          <p>浏览器未允许自动复制。请点击链接输入框后手动复制。</p>
+          <input
+            aria-label="下载链接"
+            readOnly
+            value={manualLink}
+            onFocus={(event) => event.currentTarget.select()}
+          />
+        </Modal>
+      )}
       {editing && (
         <Modal
           title="修改版本信息"

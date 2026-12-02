@@ -110,7 +110,7 @@ func testPublishingLifecycle(t *testing.T, database string) {
 			t.Fatal("escaped scope", path, status)
 		}
 	}
-	if status, _ := f.call("GET", "/v1/admin/client-releases", access, nil); status != 200 {
+	if status, catalog := f.call("GET", "/v1/admin/client-releases", access, nil); status != 200 || catalog["downloadTokens"] != nil {
 		t.Fatal(status)
 	}
 	if status, _ := f.call("GET", "/v1/publish/me", access, nil); status != 200 {

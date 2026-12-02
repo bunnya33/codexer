@@ -70,6 +70,9 @@ func TestClientReleaseCatalogIsolationAuthenticationAndRestart(t *testing.T) {
 	if w := call("GET", path, userToken, "", nil); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), installerFixture(1024)) {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	if w := call("GET", path, "", "", nil); w.Code != 401 {
+		t.Fatal("client update download accepted an anonymous request", w.Code)
+	}
 	if w := call("GET", strings.Replace(path, "agent-windows-x64-setup", "control-windows-x64", 1), userToken, "", nil); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
@@ -168,7 +171,19 @@ func TestClientReleaseHistoryDeletionAndLegacyMigration(t *testing.T) {
 	}
 	deletePath := func(v clientRelease) string { return "/v1/admin/client-releases/" + v.Target + "/" + v.ID }
 	downloadPath := func(v clientRelease) string { return "/v1/client-releases/" + v.Target + "/" + v.ID + "/download" }
+	sharePath := func(v clientRelease) string {
+		t.Helper()
+		w := call("GET", "/v1/admin/client-releases", adminToken, nil)
+		var result struct {
+			Tokens map[string]string `json:"downloadTokens"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || !hex64.MatchString(result.Tokens[v.ID]) {
+			t.Fatal("admin catalog is missing a download link")
+		}
+		return "/v1/client-package-downloads/" + v.Target + "/" + v.ID + "/" + result.Tokens[v.ID]
+	}
 	first := upload("agent-windows-x64-setup", "0.2.12")
+	firstShare := sharePath(first)
 	// Simulate the previous server's latest.json-only directory.
 	server.Close()
 	if err := os.Remove(filepath.Join(directory, "client-releases", first.ID+".json")); err != nil {
@@ -181,10 +196,22 @@ func TestClientReleaseHistoryDeletionAndLegacyMigration(t *testing.T) {
 	if got := list(); len(got) != 1 || got[0].ID != first.ID {
 		t.Fatal(got)
 	}
+	if sharePath(first) != firstShare {
+		t.Fatal("restart changed the download link")
+	}
+	if w := call("HEAD", firstShare, "", nil); w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("Content-Disposition") != "attachment; filename*=UTF-8''Agent.exe" {
+		t.Fatal("invalid download headers", w.Code, w.Header())
+	}
+	r := httptest.NewRequest("GET", firstShare, nil)
+	r.Header.Set("Range", "bytes=0-63")
+	partial := httptest.NewRecorder()
+	server.Handler().ServeHTTP(partial, r)
+	if partial.Code != 206 || !bytes.Equal(partial.Body.Bytes(), installerFixture(1024)[:64]) {
+		t.Fatal("invalid range download", partial.Code)
+	}
 
 	blocked := &clientReleaseBlockedDownload{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
-	r := httptest.NewRequest("GET", downloadPath(first), nil)
-	r.Header.Set("Authorization", "Bearer "+userToken)
+	r = httptest.NewRequest("GET", firstShare, nil)
 	done := make(chan struct{})
 	go func() { defer close(done); server.Handler().ServeHTTP(blocked, r) }()
 	<-blocked.started
@@ -203,6 +230,12 @@ func TestClientReleaseHistoryDeletionAndLegacyMigration(t *testing.T) {
 	}
 	if w := call("GET", downloadPath(first), userToken, nil); w.Code != 404 {
 		t.Fatal("historical package still advertised", w.Code)
+	}
+	if w := call("GET", firstShare, "", nil); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), installerFixture(1024)) {
+		t.Fatal("shared historical download failed", w.Code)
+	}
+	if w := call("GET", strings.Replace(firstShare, first.ID, second.ID, 1), "", nil); w.Code != 404 {
+		t.Fatal("download token authorized a different release", w.Code)
 	}
 	for _, test := range []struct {
 		method, path, token string
@@ -225,6 +258,9 @@ func TestClientReleaseHistoryDeletionAndLegacyMigration(t *testing.T) {
 	}
 	if w := call("DELETE", deletePath(first), adminToken, nil); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := call("GET", firstShare, "", nil); w.Code != 404 {
+		t.Fatal("deleted package still downloadable", w.Code)
 	}
 	for _, suffix := range []string{"", ".json"} {
 		if _, err := os.Stat(filepath.Join(directory, "client-releases", first.ID+suffix)); !os.IsNotExist(err) {

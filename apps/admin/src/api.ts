@@ -123,8 +123,12 @@ export const unpublishMobileOTA = (release: MobileOTARelease, signal: AbortSigna
 
 export const agentRelease = async () => {const value=await request<{release:AgentRelease|null}>('/v1/admin/pc-agent/release');return value.release===null?null:agentReleaseSchema.parse(value.release);};
 export async function clientReleases(){
-  const value=await request<{releases:Record<string,unknown>;packages:unknown[]}>('/v1/admin/client-releases');
-  return {releases:Object.fromEntries(Object.entries(value.releases).map(([key,v])=>[key,clientReleaseSchema.parse(v)])),packages:value.packages.map(v=>clientReleaseSchema.parse(v))};
+  const value=await request<{releases:Record<string,unknown>;packages:unknown[];downloadTokens?:Record<string,string>}>('/v1/admin/client-releases');
+  return {
+    releases:Object.fromEntries(Object.entries(value.releases).map(([key,v])=>[key,clientReleaseSchema.parse(v)])),
+    packages:value.packages.map(v=>clientReleaseSchema.parse(v)),
+    downloadTokens:value.downloadTokens??{},
+  };
 }
 export async function deleteClientRelease(release:ClientRelease){
   try { await request('/v1/admin/client-releases/'+encodeURIComponent(release.target)+'/'+encodeURIComponent(release.id),'DELETE'); }
