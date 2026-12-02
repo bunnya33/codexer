@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { createRelay, RelayStore, hash } from "./go-relay.js";
 import { testAccount } from "./account-helpers.js";
 import { WsPeer } from "./helpers.js";
+import { MAX_IDLE_TIMEOUT_MINUTES, NEVER_EXPIRES_AT } from "../packages/shared/src/session-policy.js";
 
 it("restricts idle policy to admins and renews only browser activity", async () => {
   const store = await RelayStore.open(),
@@ -18,7 +19,7 @@ it("restricts idle policy to admins and renews only browser activity", async () 
     const path = "/v1/admin/auth-settings";
     expect((await app.inject({ url: path })).statusCode).toBe(401);
     expect((await app.inject({ url: path, headers: user.headers })).statusCode).toBe(403);
-    for (const idleTimeoutMinutes of [0, -1, 1.5, 43201, "60"])
+    for (const idleTimeoutMinutes of [-1, 1.5, MAX_IDLE_TIMEOUT_MINUTES + 1, "60", null, true])
       expect(
         (
           await app.inject({
@@ -100,22 +101,41 @@ it("closes idle sockets even when transport pongs continue", async () => {
     await app.close();
   }
 });
-it("persists policy changes without reviving expired logins", async () => {
+it("applies longer and permanent policies without reviving expired logins", async () => {
   const dir = await mkdtemp(join(tmpdir(), "go-session-policy-"));
+  const day = 24 * 60 * 60 * 1000;
   let store: RelayStore | undefined;
   try {
     store = await RelayStore.open(undefined, dir);
     const user = await testAccount(store);
-    const session = await store.createSession(user.id);
+    const admin = await testAccount(store, "admin", "admin");
+    const expired = await store.createSession(user.id);
     await store.query("UPDATE sessions SET expires_at=$2 WHERE hash=$1", [
-      hash(session.session),
+      hash(expired.session),
       Date.now() - 1,
     ]);
-    await store.setAuthSettings({ idleTimeoutMinutes: 1440 });
-    expect(await store.sessionPrincipal(session.session)).toBeNull();
+    const lastActive = Date.now() - 45 * day;
+    await store.query("UPDATE sessions SET last_active_at=$2 WHERE hash=$1", [hash(user.session), lastActive]);
+    const longer = 90 * 24 * 60;
+    expect(await store.setAuthSettings({ idleTimeoutMinutes: longer })).toEqual({ idleTimeoutMinutes: longer, agentSessionDays: 7 });
+    expect((await store.sessionPrincipal(user.session))?.expiresAt).toBe(lastActive + 90 * day);
+    expect(await store.sessionPrincipal(expired.session)).toBeNull();
+
+    await store.setAuthSettings({ idleTimeoutMinutes: 0 });
+    expect((await store.sessionPrincipal(user.session))?.expiresAt).toBe(NEVER_EXPIRES_AT);
+    expect((await store.sessionPrincipal(admin.session))?.expiresAt).toBe(NEVER_EXPIRES_AT);
+    expect((await store.createSession(user.id)).expiresAt).toBe(NEVER_EXPIRES_AT);
+    expect(await store.touchSession(hash(admin.session))).toEqual({ idleTimeoutMinutes: 0, expiresAt: NEVER_EXPIRES_AT });
+    expect(await store.sessionPrincipal(expired.session)).toBeNull();
     await store.close();
     store = await RelayStore.open(undefined, dir);
-    expect(await store.authSettings()).toEqual({ idleTimeoutMinutes: 1440, agentSessionDays: 7 });
+    expect(await store.authSettings()).toEqual({ idleTimeoutMinutes: 0, agentSessionDays: 7 });
+    expect((await store.sessionPrincipal(user.session))?.expiresAt).toBe(NEVER_EXPIRES_AT);
+    await store.setAuthSettings({ idleTimeoutMinutes: 1440 });
+    expect(await store.sessionPrincipal(user.session)).toBeNull();
+    expect((await store.sessionPrincipal(admin.session))!.expiresAt).toBeLessThanOrEqual(Date.now() + day + 100);
+    await store.setAuthSettings({ idleTimeoutMinutes: 0 });
+    expect(await store.sessionPrincipal(user.session)).toBeNull();
   } finally {
     await store?.close();
     await rm(dir, { recursive: true, force: true });

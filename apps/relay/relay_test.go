@@ -315,7 +315,7 @@ func TestAuthAndMetricsRoutes(t *testing.T) {
 			}
 		}
 	}
-	for _, v := range []string{"0", "1.5", "\"60\"", "43201"} {
+	for _, v := range []string{"-1", "1.5", "\"60\"", "null", "52560001"} {
 		req := httptest.NewRequest("PUT", "/v1/admin/auth-settings", strings.NewReader(`{"idleTimeoutMinutes":`+v+`}`))
 		req.Header.Set("Authorization", "Bearer "+str(session["session"]))
 		w := httptest.NewRecorder()

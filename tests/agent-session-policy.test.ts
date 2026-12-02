@@ -23,7 +23,7 @@ it('allows only administrators to configure PC durations and validates partial p
     for (const agentSessionDays of [-1, 1.5, MAX_AGENT_SESSION_DAYS + 1, '30', null, true]) {
       expect((await update({ agentSessionDays })).statusCode).toBe(400);
     }
-    for (const payload of [{}, { other: 0 }, { agentSessionDays: 0, other: 0 }, { idleTimeoutMinutes: 0, agentSessionDays: 0 }]) {
+    for (const payload of [{}, { other: 0 }, { agentSessionDays: 0, other: 0 }, { idleTimeoutMinutes: -1, agentSessionDays: 0 }]) {
       expect((await update(payload)).statusCode).toBe(400);
     }
     expect((await update({ agentSessionDays: 90 })).json()).toEqual({ idleTimeoutMinutes: 10080, agentSessionDays: 90 });

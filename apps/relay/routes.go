@@ -93,6 +93,9 @@ func (s *Server) routes() {
 		return M{"role": p.Kind, "userId": p.ID}
 	})
 	s.route("POST /v1/auth/active", "member", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
+		// Apply each foreground touch wholly before or after a policy update.
+		s.exclusive.RLock()
+		defer s.exclusive.RUnlock()
 		value := s.Store.TouchSession(p.Hash)
 		if value == nil {
 			fail(401, "unauthorized")

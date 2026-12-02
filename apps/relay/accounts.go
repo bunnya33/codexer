@@ -20,8 +20,18 @@ type Principal struct {
 
 var passwordSlots = make(chan struct{}, 2)
 
-// Largest valid JavaScript Date; old Agents also accept this numeric expiry.
-const neverExpiresAt int64 = 8640000000000000
+const (
+	maxIdleTimeoutMinutes int64 = 36500 * 24 * 60
+	// Largest valid JavaScript Date. Keep the expiry numeric for existing clients.
+	neverExpiresAt int64 = 8640000000000000
+)
+
+func sessionExpiry(at, lifetimeMs int64) int64 {
+	if lifetimeMs == 0 {
+		return neverExpiresAt
+	}
+	return at + lifetimeMs
+}
 
 func passwordKey(password, salt string) []byte {
 	passwordSlots <- struct{}{}
@@ -140,7 +150,7 @@ func (s *Store) UpdateAuthSettings(settings M) M {
 	for key, raw := range settings {
 		value := num(raw)
 		if key == "idleTimeoutMinutes" {
-			if value < 1 || value > 43200 {
+			if value < 0 || value > maxIdleTimeoutMinutes {
 				fail(400, "invalid-request")
 			}
 		} else if key == "agentSessionDays" {
@@ -158,7 +168,11 @@ func (s *Store) UpdateAuthSettings(settings M) M {
 			minutes := num(raw)
 			t.Q("DELETE FROM sessions WHERE device_id IS NULL AND expires_at<=$1", at)
 			t.Q("UPDATE auth_settings SET idle_timeout_minutes=$1 WHERE id=1", minutes)
-			t.Q("UPDATE sessions SET expires_at=last_active_at+$1 WHERE device_id IS NULL", minutes*60000)
+			if minutes == 0 {
+				t.Q("UPDATE sessions SET expires_at=$1 WHERE device_id IS NULL", neverExpiresAt)
+			} else {
+				t.Q("UPDATE sessions SET expires_at=last_active_at+$1 WHERE device_id IS NULL", minutes*60000)
+			}
 		}
 		if raw, ok := settings["agentSessionDays"]; ok {
 			days := num(raw)
@@ -179,13 +193,10 @@ func (s *Store) UpdateAuthSettings(settings M) M {
 func (s *Store) CreateSession(id, device string) M {
 	timeout := s.IdleTimeout() * 60000
 	at := now()
-	expires := at + timeout
+	expires := sessionExpiry(at, timeout)
 	if device != "" {
 		days := num(s.AuthSettings()["agentSessionDays"])
-		expires = at + days*86400000
-		if days == 0 {
-			expires = neverExpiresAt
-		}
+		expires = sessionExpiry(at, days*86400000)
 	}
 	session := token(32)
 	if s.One("INSERT INTO sessions(hash,user_id,device_id,expires_at,last_active_at) SELECT $1,id,$3,$4,$5 FROM users WHERE id=$2 AND revoked_at IS NULL AND password_hash IS NOT NULL RETURNING hash", hash(session), id, nullable(device), expires, at) == nil {
@@ -213,7 +224,8 @@ func (s *Store) SessionHash(h, device string) *Principal {
 }
 func (s *Store) TouchSession(h string) M {
 	minutes := s.IdleTimeout()
-	r := s.One("UPDATE sessions SET last_active_at=$2,expires_at=$3 WHERE hash=$1 AND device_id IS NULL AND expires_at>$2 AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND revoked_at IS NULL AND password_hash IS NOT NULL) RETURNING expires_at", h, now(), now()+minutes*60000)
+	at := now()
+	r := s.One("UPDATE sessions SET last_active_at=$2,expires_at=$3 WHERE hash=$1 AND device_id IS NULL AND expires_at>$2 AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND revoked_at IS NULL AND password_hash IS NOT NULL) RETURNING expires_at", h, at, sessionExpiry(at, minutes*60000))
 	if r == nil {
 		return nil
 	}

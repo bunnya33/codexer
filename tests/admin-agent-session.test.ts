@@ -8,8 +8,8 @@ beforeAll(async () => {
   javascript = result.outputFiles!.find(file => file.path.endsWith('.js'))!.text;
 });
 
-async function fixture(initialDays = 7) {
-  let policy = { idleTimeoutMinutes: 10080, agentSessionDays: initialDays };
+async function fixture(initialDays = 7, initialIdleMinutes = 10080) {
+  let policy = { idleTimeoutMinutes: initialIdleMinutes, agentSessionDays: initialDays };
   const saved: unknown[] = [], errors: unknown[] = [];
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://admin.test/admin/', runScripts: 'dangerously', pretendToBeVisual: true, beforeParse(window) {
     window.localStorage.setItem('codexer.admin.session.v2', 'fixture-admin');
@@ -65,5 +65,32 @@ it('restores never-expiring mode when reloading saved settings', async () => {
     const form = dom.window.document.querySelector('form[aria-label="PC Agent 登录有效期设置"]')!;
     await vi.waitFor(() => expect(form.querySelector('select')!.value).toBe('never'));
     expect(form.querySelector('input')).toBeNull(); expect(errors).toEqual([]);
+  } finally { dom.window.close(); }
+});
+
+it('loads permanent browser logins and saves a longer timeout or permanent mode', async () => {
+  const { dom, saved, errors, getPolicy } = await fixture(7, 0);
+  try {
+    const { document, Event } = dom.window;
+    const form = document.querySelector('form[aria-label="登录超时设置"]')!;
+    const mode = form.querySelector<HTMLSelectElement>('select[aria-label="登录到期方式"]')!;
+    await vi.waitFor(() => expect(mode.value).toBe('never'));
+    expect(form.querySelector('input')).toBeNull();
+
+    mode.value = 'duration'; mode.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(form.querySelector('input')).not.toBeNull());
+    const input = form.querySelector('input')!;
+    const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(input, '90'); input.dispatchEvent(new Event('input', { bubbles: true }));
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(saved).toEqual([{ idleTimeoutMinutes: 90 * 1440 }]));
+    await vi.waitFor(() => expect(form.querySelector('button')!.disabled).toBe(false));
+
+    mode.value = 'never'; mode.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(form.querySelector('input')).toBeNull());
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(saved).toEqual([{ idleTimeoutMinutes: 90 * 1440 }, { idleTimeoutMinutes: 0 }]));
+    expect(getPolicy()).toEqual({ idleTimeoutMinutes: 0, agentSessionDays: 7 });
+    expect(errors).toEqual([]);
   } finally { dom.window.close(); }
 });
