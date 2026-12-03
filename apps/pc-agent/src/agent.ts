@@ -595,7 +595,7 @@ export class PcAgent extends EventEmitter {
       let message: { type?: string; command?: unknown; requestId?: unknown; threadId?: unknown; cursor?: unknown; features?: unknown };
       try { message = JSON.parse(bytes.toString()) as typeof message; } catch { socket.close(1008, "invalid-message"); return; }
       if (message.type === "device.welcome") {
-        if (Array.isArray(message.features) && message.features.includes("files")) this.send({ type: "device.capabilities", features: ['files', ...(message.features.includes('previews') ? ['previews'] : [])] });
+        if (Array.isArray(message.features) && message.features.includes("files")) this.send({ type: "device.capabilities", features: message.features.filter(feature => ['files', 'previews', 'preview-assets'].includes(feature)) });
         this.relayError = null;
         this.log("relay-connected");
         void this.writeStatus();
@@ -642,7 +642,7 @@ export class PcAgent extends EventEmitter {
           const { requestId, threadId, path, offset, version } = request.data;
           try {
             if (!this.catalog?.threads.some(thread => thread.id === threadId && !thread.archived)) throw new Error("file-not-in-thread");
-            const file = await this.files.read(threadId, path, offset, version);
+            const file = await this.files.read(threadId, path, offset, version, request.data.previewAsset);
             if (current()) this.send({ type: "device.file", requestId, threadId, path, file, code: null });
           } catch (error) {
             const code = fileResponseSchema.shape.code.safeParse(error instanceof Error ? error.message : "");

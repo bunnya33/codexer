@@ -1889,6 +1889,22 @@ private slots:
     request["offset"] = 0;
     QCOMPARE(QByteArray::fromBase64(
                  agent->readFile(request)["base64"].toString().toLatin1()), html);
+    const auto asset = QString::fromUtf8("资源/main.js");
+    QVERIFY(QDir().mkpath(temp.path() + "/资源"));
+    save(temp.filePath(asset), "export default 42;");
+    Object dependency{{"threadId", "thread-test"}, {"path", path}, {"previewAsset", asset}};
+    const auto module = agent->readFile(dependency);
+    QCOMPARE(module["name"].toString(), QString("main.js"));
+    dependency["version"] = module["version"];
+    dependency["offset"] = 0;
+    QCOMPARE(QByteArray::fromBase64(agent->readFile(dependency)["base64"].toString().toLatin1()), QByteArray("export default 42;"));
+    dependency["threadId"] = "other-thread";
+    QVERIFY_EXCEPTION_THROWN(agent->readFile(dependency), Error);
+    dependency["threadId"] = "thread-test";
+    for (const auto &invalid : {"../main.js", ".private/config.json", "logs.txt", "C:/outside.js"}) {
+      dependency["previewAsset"] = invalid;
+      QVERIFY_EXCEPTION_THROWN(agent->readFile(dependency), Error);
+    }
     request["threadId"] = "other-thread";
     QVERIFY_EXCEPTION_THROWN(agent->readFile(request), Error);
 

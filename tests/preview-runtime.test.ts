@@ -110,6 +110,40 @@ it('maps browser API and HMR traffic once, including relative paths and Relay-de
   } finally { dom.window.close(); }
 });
 
+it('loads runtime assets and resolves API requests against the upstream document base', async () => {
+  const prefix = '/v1/previews/' + 'a'.repeat(64) + '/';
+  const relay = 'https://relay.example';
+  const requests: string[] = [];
+  const html = rewritePreviewContent('<html><head><base href="/app/"></head><body></body></html>', 'text/html', prefix, 'http://localhost:5173', '/demo/nested/');
+  const dom = new JSDOM(html, {
+    runScripts: 'dangerously', url: relay + prefix + 'demo/nested/',
+    beforeParse(window) {
+      Object.assign(window, { Request, fetch: async (url: string) => { requests.push(url); } });
+    },
+  });
+  try {
+    const { window } = dom;
+    const { document } = window;
+    expect(document.baseURI).toBe(relay + prefix + 'app/');
+    const img = new window.Image();
+    img.src = '/assets/logo.svg?variant=2#icon';
+    expect(img.src).toBe(relay + prefix + 'assets/logo.svg?variant=2#icon');
+    const link = document.createElement('link');
+    link.setAttribute('HREF', 'http://localhost:5173/assets/theme.css');
+    expect(link.href).toBe(relay + prefix + 'assets/theme.css');
+    img.src = 'relative.png';
+    expect(img.getAttribute('src')).toBe('relative.png');
+    expect(img.src).toBe(relay + prefix + 'app/relative.png');
+    for (const url of [relay + prefix + 'a.png', 'http://localhost:4000/a.png', 'https://cdn.example/a.png', 'data:image/png;base64,AA==', 'blob:' + relay + '/abc']) {
+      img.setAttribute('src', url);
+      expect(img.getAttribute('src')).toBe(url);
+    }
+    await window.fetch('data.json');
+    await window.fetch('../../../root.json');
+    expect(requests).toEqual([prefix + 'app/data.json', prefix + 'root.json']);
+  } finally { dom.window.close(); }
+});
+
 it('lets a sandboxed app read an optional cookie before opening its WebSocket', () => {
   const prefix = '/v1/previews/' + 'a'.repeat(64) + '/';
   const sockets: string[] = [];

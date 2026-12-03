@@ -1,12 +1,14 @@
 package relay
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"html"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -375,24 +377,70 @@ func (s *Server) sharedPreviewError(w http.ResponseWriter, r *http.Request, p *P
 	}
 }
 
-func (s *Server) sharedHTML(w http.ResponseWriter, r *http.Request, p *Preview) {
+// Set MIME types explicitly. The Relay's OS registry may not know JS modules,
+// WebAssembly or fonts, and browsers enforce module MIME types.
+var previewFileTypes = map[string]string{
+	".htm": "text/html", ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript",
+	".json": "application/json", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png",
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+	".ico": "image/x-icon", ".bmp": "image/bmp", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+	".otf": "font/otf", ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".webm": "video/webm", ".wav": "audio/wav",
+	".ogg": "audio/ogg", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream",
+}
+
+func (s *Server) servePreviewFile(w http.ResponseWriter, r *http.Request, p *Preview) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		fail(405, "method-not-allowed")
 	}
-	if r.PathValue("path") != "index.html" {
+	token := r.PathValue("token")
+	asset := r.PathValue("path")
+	fields := M{"path": p.FilePath}
+	kind := "text/html"
+	if p.Principal.Share == "" {
+		if strings.HasSuffix(asset, "/") || asset == "" {
+			asset += "index.html"
+		}
+		if asset != path.Base(strings.ReplaceAll(p.FilePath, "\\", "/")) {
+			kind = previewFileTypes[strings.ToLower(path.Ext(asset))]
+			if kind == "" || !validProjectPath(asset) || jsLength(asset) > 4096 {
+				fail(404, "preview-page-not-found")
+			}
+			fields["previewAsset"] = asset
+		}
+		release := s.admitPreviewRead(r.Context(), p.Device, "file")
+		defer release()
+		s.previewFor(token)
+	} else if asset != "index.html" {
 		fail(404, "preview-page-not-found")
 	}
 	r = r.Clone(r.Context())
 	r.SetPathValue("deviceId", p.Device)
 	r.SetPathValue("threadId", p.Thread)
-	info := s.requestTransfer(r, p.Principal, "file", M{"path": p.FilePath})
+	info := s.requestTransfer(r, p.Principal, "file", fields)
 	size := num(info["size"])
 	if size > s.previewMaxBytes() {
-		fail(413, "preview-html-too-large")
+		if p.Principal.Share != "" {
+			fail(413, "preview-html-too-large")
+		}
+		fail(413, "file-preview-too-large")
+	}
+	local := previewAssetSources(r, token)
+	w.Header().Set("Content-Type", kind)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", previewResponseCSP(local))
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if r.Method == "HEAD" {
+		s.previewFor(token)
+		return
 	}
 	content := make([]byte, 0, size)
+	fields["version"] = info["version"]
 	for offset := int64(0); offset < size; {
-		file := s.requestTransfer(r, p.Principal, "file", M{"path": p.FilePath, "offset": offset, "version": info["version"]})
+		s.previewFor(token)
+		fields["offset"] = offset
+		file := s.requestTransfer(r, p.Principal, "file", fields)
 		chunk, e := base64.StdEncoding.DecodeString(str(file["base64"]))
 		if e != nil || len(chunk) == 0 || num(file["size"]) != size {
 			fail(502, "invalid-file-response")
@@ -400,17 +448,24 @@ func (s *Server) sharedHTML(w http.ResponseWriter, r *http.Request, p *Preview) 
 		content = append(content, chunk...)
 		offset += int64(len(chunk))
 	}
-	if !utf8.Valid(content) {
-		fail(422, "invalid-preview-html")
+	s.previewFor(token)
+	if strings.HasPrefix(kind, "text/") {
+		if !utf8.Valid(content) {
+			fail(422, "invalid-preview-html")
+		}
+		text := string(content)
+		if p.Principal.Share == "" {
+			prefix := "/v1/previews/" + token + "/"
+			p.mu.Lock()
+			storage := p.Storage
+			p.mu.Unlock()
+			text = rewritePreview(text, kind, prefix, p.Origin, strings.TrimPrefix(r.URL.RequestURI(), strings.TrimSuffix(prefix, "/")), storage)
+		}
+		if kind == "text/html" {
+			text = previewDocument(text, p.Channel, p.State, local)
+		}
+		content = []byte(text)
+		w.Header().Set("Content-Type", kind+"; charset=utf-8")
 	}
-	s.sharePrincipal(p.Principal.Share, p.Device, p.Thread)
-	local := previewAssetSources(r, r.PathValue("token"))
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", previewResponseCSP(local))
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	if r.Method != "HEAD" {
-		w.Write([]byte(previewDocument(string(content), p.Channel, nil, local)))
-	}
+	http.ServeContent(w, r, asset, time.Time{}, bytes.NewReader(content))
 }

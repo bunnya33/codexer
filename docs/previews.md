@@ -16,7 +16,9 @@ PC Agent 从当前会话引用的路径读取 HTML，沿用文件传输通道。
 
 Web 和 RelayDesk 在消息内使用没有 `allow-same-origin` 的沙盒 iframe；iOS/Android 使用 WebView 的可信外壳，内容仍在内部沙盒 iframe 中执行。预览拿不到主界面的登录凭据、存储或本机文件 API。
 
-HTML 片段获得基础可视化样式和 `window.openai.widgetState`、`setWidgetState`、`sendFollowUpMessage` 兼容接口。完整 HTML 文档也可以预览。依赖相对本机文件的资源应打包进 HTML，或者通过本地开发服务器预览。外部脚本、样式和字体仅允许常用可视化 CDN；完整官方客户端的所有专用接口和 MCP App 功能不属于这个兼容层。
+HTML 片段获得基础可视化样式和 `window.openai.widgetState`、`setWidgetState`、`sendFollowUpMessage` 兼容接口。完整 HTML 文档也可以预览。新版控制端打开会话中的 HTML 时，Relay 为入口文件创建私有临时地址。浏览器按需通过 Agent 读取入口目录及其子目录中的网页资源，包括样式、JavaScript 模块、图片、字体、媒体和 JSON。旧会话中的 HTML 链接和 visualize 引用也走这个入口。文件名和子目录可以包含中文和空格，无需启动本地服务或配置个人指令。
+
+网页可以读取该目录内支持的资源类型，因此入口应与可供预览的资源放在一起。Agent 拒绝隐藏路径、目录跳转和资源符号链接。公开 HTML 分享仍只提供原文件。服务器、Agent 和控制端都支持资源预览时自动启用，旧版本组合继续使用原有的单文件预览。需要执行后端代码或使用实时 API 的页面仍通过运行中的本地服务地址打开。外部脚本、样式和字体仅允许常用可视化 CDN；完整官方客户端的所有专用接口和 MCP App 功能不属于这个兼容层。
 
 ## Tweak 和元素标注
 
@@ -49,6 +51,8 @@ Qt Agent `0.2.28` 修复 WebSocket 握手中重复的 `Host`／`Origin` 请求�
 HTML 资源地址、CSS URL、Vite 模块导入和浏览器 fetch/XHR/WebSocket 会映射到独立的预览路径。路径代理不是一个完整透明的浏览器域名：依赖 `window.location` 原始路径的 SPA 路由、框架硬编码的资源地址、Service Worker、浏览器持久存储和复杂认证流程可能需要适配预览基础路径。原生 WebView 的实际手势、键盘和导航行为仍需 iOS/Android 实机验收。
 
 代理页面提供 `window.__CODEXER_PREVIEW_BASE__`。需要基础路径的前端可以在 React Router 的 `basename` 或 Vue Router 的 history base 中使用它，普通本机访问时回退到 `/`。
+
+Relay 会转发脚本通过 `img.src`、`link.href` 等常见 DOM 属性或 `setAttribute` 设置的同服务资源地址。页面自己的 `<base href>` 决定相对资源和 API 的解析目录。这项修复随服务器更新，重新打开预览后生效。
 
 ## 开发验证
 

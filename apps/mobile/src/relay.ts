@@ -9,7 +9,7 @@ import type { ThreadNotification } from '../../../packages/protocol/src/weixin';
 import { mergeTurnHistory } from '../../../packages/client-shared/src/activity';
 import { agentErrorMessage } from '../../../packages/client-shared/src/agent-errors';
 import { previewFileInfoSchema, previewFilePayloadSchema } from '../../../packages/client-shared/src/file-preview';
-import type { FileInfo } from '../../../packages/protocol/src/files';
+import type { PreviewFileInfo } from '../../../packages/client-shared/src/file-preview';
 import { projectPageSchema, projectQuerySchema } from '../../../packages/protocol/src/project-files';
 import type { ProjectQuery, ProjectPage } from '../../../packages/protocol/src/project-files';
 import { projectTransferCreateSchema, projectTransferSchema } from '../../../packages/protocol/src/project-transfers';
@@ -702,7 +702,7 @@ export class RelayClient {
     return { uri: `${this.view.url}/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/images/${imageId}`, headers: { authorization: `Bearer ${this.token}` } };
   }
 
-  async fileInfo(deviceId: string, threadId: string, path: string, signal: AbortSignal): Promise<FileInfo> {
+  async fileInfo(deviceId: string, threadId: string, path: string, signal: AbortSignal): Promise<PreviewFileInfo> {
     const result = await this.api<unknown>(`/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/files/info?path=${encodeURIComponent(path)}`, undefined, 'GET', false, signal);
     return previewFileInfoSchema.parse(result);
   }
@@ -773,12 +773,15 @@ export class RelayClient {
     return JSON.stringify([this.view.url, (hash >>> 0).toString(16), deviceId, threadId, source]);
   }
 
-  async openPreview(deviceId: string, threadId: string, url: string, channel: string, state: WidgetState | null, signal: AbortSignal): Promise<string> {
+  async openPreview(deviceId: string, threadId: string, sourcePath: string, channel: string, state: WidgetState | null, signal: AbortSignal, kind: 'server' | 'html' = 'server'): Promise<string> {
     const owner = { base: this.view.url, session: this.token };
-    const result = await this.api<{ path: string; expiresAt: number; leaseSeconds?: number }>(`/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/previews`, {url, channel, state, clientId: this.previewClient}, 'POST', false, signal);
+    const entry = kind === 'html' ? {filePath: sourcePath} : {url: sourcePath};
+    const result = await this.api<{ path: string; expiresAt: number; leaseSeconds?: number }>(`/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/previews`, {...entry, channel, state, clientId: this.previewClient}, 'POST', false, signal);
     if (!/^\/v1\/previews\/[a-f0-9]{64}\//.test(result.path)) throw new Error('预览地址无效');
     const source = owner.base + result.path;
     this.previewSessions.set(source, { ...owner, leased: result.leaseSeconds === 90 });
+    // Opening a file capability already checks the entry with its owning Agent.
+    if (kind === 'html') return source;
     try {
       const response = await fetch(source, { signal });
       if (!response.ok) {

@@ -26,6 +26,7 @@ export const fileRequestSchema = z
     requestId: z.string().uuid(),
     threadId: z.string().min(1).max(160),
     path: filePathSchema,
+    previewAsset: filePathSchema.optional(),
     offset: z.number().int().min(0).max(MAX_FILE_BYTES).optional(),
     version: fileVersionSchema.optional(),
   })

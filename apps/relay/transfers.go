@@ -149,7 +149,7 @@ func (s *Server) requestTransfer(r *http.Request, p *Principal, kind string, fie
 		release := s.admitImage(r.Context(), id)
 		defer release()
 	}
-	pending := &Pending{Device: id, Thread: thread, Kind: kind, ID: uuid(), Principal: p, Reply: make(chan response, 1), Path: str(fields["path"]), Version: str(fields["version"])}
+	pending := &Pending{Device: id, Thread: thread, Kind: kind, ID: uuid(), Token: r.PathValue("token"), Principal: p, Reply: make(chan response, 1), Path: str(fields["path"]), Version: str(fields["version"])}
 	if kind == "image" {
 		pending.Path = str(fields["imageId"])
 	}
@@ -162,7 +162,7 @@ func (s *Server) requestTransfer(r *http.Request, p *Principal, kind string, fie
 		s.authorizeThread(p, id, thread, kind != "file")
 		if p.Share != "" {
 			row := s.Store.PublicPreviewShare(p.Share)
-			if row == nil || kind != "file" || (row["kind"] != "html" && row["kind"] != "audio") || row["source"] != fields["path"] {
+			if row == nil || kind != "file" || fields["previewAsset"] != nil || (row["kind"] != "html" && row["kind"] != "audio") || row["source"] != fields["path"] {
 				fail(410, "preview-share-disabled")
 			}
 		}
@@ -178,7 +178,7 @@ func (s *Server) requestTransfer(r *http.Request, p *Principal, kind string, fie
 		}
 		if kind == "file" {
 			a.mu.Lock()
-			supported := a.files
+			supported := a.files && (fields["previewAsset"] == nil || a.previewAssets)
 			a.mu.Unlock()
 			if !supported {
 				fail(409, "agent-update-required")
@@ -354,7 +354,15 @@ func (s *Server) transferRoutes() {
 			fail(400, "invalid-request")
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		return s.previewFileInfo(s.requestTransfer(r, p, "file", M{"path": path}))
+		info := s.previewFileInfo(s.requestTransfer(r, p, "file", M{"path": path}))
+		if a := s.agent(r.PathValue("deviceId")); a != nil {
+			a.mu.Lock()
+			if a.previewAssets {
+				info["previewAssets"] = true
+			}
+			a.mu.Unlock()
+		}
+		return info
 	})
 	s.route("GET "+base+"/files/content", "user", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 		path, version := r.URL.Query().Get("path"), r.URL.Query().Get("version")

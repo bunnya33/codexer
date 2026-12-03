@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -90,7 +91,7 @@ func rewritePreview(text, kind, prefix, origin, path string, storage ...M) strin
 	if len(storage) > 0 && storage[0] != nil {
 		initialStorage = storage[0]
 	}
-	bootstrap := strings.NewReplacer("@@BASE@@", html.EscapeString(prefix+strings.TrimPrefix(path, "/")), "@@PREFIX@@", scriptJSON(prefix), "@@ORIGIN@@", scriptJSON(origin), "@@PATH@@", scriptJSON(path), "@@STORAGE@@", scriptJSON(initialStorage)).Replace(previewBootstrap)
+	bootstrap := strings.NewReplacer("@@PREFIX@@", scriptJSON(prefix), "@@ORIGIN@@", scriptJSON(origin), "@@PATH@@", scriptJSON(path), "@@STORAGE@@", scriptJSON(initialStorage)).Replace(previewBootstrap)
 	return injectHead(text, bootstrap)
 }
 func injectHead(text, head string) string {
@@ -194,7 +195,10 @@ func (s *Server) previewFor(token string) *Preview {
 		fail(409, "device-offline")
 	}
 	a.mu.Lock()
-	supported := a.previews || p.FilePath != "" && a.files
+	supported := a.previews
+	if p.FilePath != "" {
+		supported = a.files && (p.Principal.Share != "" || a.previewAssets)
+	}
 	a.mu.Unlock()
 	if !supported {
 		fail(409, "agent-update-required")
@@ -228,16 +232,33 @@ func (s *Server) previewRoutes() {
 		if _, ok := b["clientId"]; ok && (client == "" || jsLength(client) > 160) {
 			fail(400, "invalid-request")
 		}
-		u, e := url.Parse(raw)
-		if e != nil || !loopbackURL.MatchString(raw) || u.User != nil || jsLength(raw) > 2048 || channel == "" || jsLength(channel) > 160 {
+		if channel == "" || jsLength(channel) > 160 {
 			fail(400, "invalid-preview-url")
 		}
+		file := str(b["filePath"])
+		var u *url.URL
+		if file != "" && raw == "" {
+			shareSource("html", file)
+			info := s.requestTransfer(r, p, "file", M{"path": file})
+			if num(info["size"]) > s.previewMaxBytes() {
+				fail(413, "file-preview-too-large")
+			}
+			// This origin is used only to resolve document URLs. File-backed
+			// capabilities never use the HTTP or WebSocket upstream transport.
+			u = &url.URL{Scheme: "https", Host: "preview.invalid", Path: "/" + path.Base(strings.ReplaceAll(file, "\\", "/"))}
+		} else {
+			var err error
+			u, err = url.Parse(raw)
+			if file != "" || err != nil || !loopbackURL.MatchString(raw) || u.User != nil || jsLength(raw) > 2048 {
+				fail(400, "invalid-preview-url")
+			}
+		}
 		data := make([]byte, 32)
-		if _, e = rand.Read(data); e != nil {
+		if _, e := rand.Read(data); e != nil {
 			panic(e)
 		}
 		token := hex.EncodeToString(data)
-		v := &Preview{Device: r.PathValue("deviceId"), Thread: r.PathValue("threadId"), Origin: u.Scheme + "://" + u.Host, Channel: channel, Principal: p, Expires: now() + 1800000, Cookies: map[string]string{}}
+		v := &Preview{Device: r.PathValue("deviceId"), Thread: r.PathValue("threadId"), Origin: u.Scheme + "://" + u.Host, Channel: channel, Principal: p, Expires: now() + 1800000, Cookies: map[string]string{}, FilePath: file}
 		if client != "" {
 			v.Client = client
 			v.LeaseUntil = now() + 90000
@@ -337,7 +358,7 @@ func (s *Server) previewStorage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	w.Header().Set("Cache-Control", "no-store")
-	if p.FilePath != "" {
+	if p.FilePath != "" && p.Principal.Share != "" {
 		fail(404, "preview-page-not-found")
 	}
 	if r.Method == "OPTIONS" {
@@ -373,7 +394,7 @@ func (s *Server) previewHTTP(w http.ResponseWriter, r *http.Request) {
 	p := s.previewFor(r.PathValue("token"))
 	defer s.sharedPreviewError(w, r, p)
 	if p.FilePath != "" {
-		s.sharedHTML(w, r, p)
+		s.servePreviewFile(w, r, p)
 		return
 	}
 	if !strings.Contains(" GET HEAD POST PUT PATCH DELETE OPTIONS ", " "+r.Method+" ") {

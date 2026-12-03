@@ -20,6 +20,7 @@ type Peer struct {
 	principal                                *Principal
 	devices                                  map[string]bool
 	files, previews, projectFiles, resources bool
+	previewAssets                            bool
 	extendedThreads                          bool
 	projectedDevices                         map[string]bool
 	lastPong                                 atomic.Int64
@@ -390,7 +391,7 @@ func (s *Server) deviceSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			s.Store.Q("UPDATE devices SET last_seen_at=$2 WHERE id=$1", id, now())
 			s.Store.Q("DELETE FROM removed_devices WHERE device_id=$1", id)
-			p.Send(M{"type": "device.welcome", "deviceId": id, "protocolVersion": 1, "threadLimit": s.Store.AgentSettings()["threadLimit"], "features": []string{"catalog", "history", "images", "files", "previews", "attachments", "project-files", "resources"}})
+			p.Send(M{"type": "device.welcome", "deviceId": id, "protocolVersion": 1, "threadLimit": s.Store.AgentSettings()["threadLimit"], "features": []string{"catalog", "history", "images", "files", "previews", "attachments", "project-files", "resources", "preview-assets"}})
 			s.Broadcast(id, M{"type": "device.presence", "deviceId": id, "online": true})
 		})
 		announceSnapshot, announceCatalog := true, true
@@ -471,6 +472,9 @@ func (s *Server) deviceSocket(w http.ResponseWriter, r *http.Request) {
 						}
 						if f == "previews" {
 							p.previews = true
+						}
+						if f == "preview-assets" {
+							p.previewAssets = true
 						}
 						if f == "project-files" {
 							p.projectFiles = true

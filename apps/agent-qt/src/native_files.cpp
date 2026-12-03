@@ -447,6 +447,33 @@ Object Service::readFile(const Object &request) {
   if (path.isEmpty() || !QFileInfo(path).isAbsolute() ||
       !fileSources[id].contains(path))
     throw Error("file-not-in-thread");
+  if (request.contains("previewAsset")) {
+    const auto asset = request["previewAsset"].toString();
+    static const QRegularExpression webFile(
+        R"(\.(?:html?|css|m?js|json|wasm|svg|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|mp[34]|webm|wav|ogg|glb|gltf|bin)$)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression reserved(
+        R"(^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$))", QRegularExpression::CaseInsensitiveOption);
+    const QFileInfo entry(path);
+    if (!QStringList{"html", "htm"}.contains(entry.suffix().toLower()) ||
+        !entry.isFile() || entry.isSymLink() || entry.isJunction() ||
+        asset.size() > 4096 || asset.contains(QRegularExpression(R"([\\:\x00-\x1f\x7f])")) ||
+        !webFile.match(asset).hasMatch())
+      throw Error("file-not-in-thread");
+    const auto root = entry.dir().canonicalPath();
+    if (root.isEmpty()) throw Error("file-unavailable");
+    path = root;
+    for (const auto &part : asset.split('/')) {
+      if (part.isEmpty() || part.startsWith('.') || part.endsWith('.') ||
+          part.endsWith(' ') || reserved.match(part).hasMatch())
+        throw Error("file-not-in-thread");
+      path = QDir(path).filePath(part);
+      const QFileInfo item(path);
+      if (item.isSymLink() || item.isJunction()) throw Error("file-not-in-thread");
+      if (!item.exists()) throw Error("file-unavailable");
+    }
+    if (!within(root, QFileInfo(path).canonicalFilePath())) throw Error("file-not-in-thread");
+  }
   return filePayload(request,path);
 }
 Object filePayload(const Object &request, const QString &path) {

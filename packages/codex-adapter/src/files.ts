@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { lstat, open, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import MarkdownIt from "markdown-it";
 import { fileName, localFilePath } from "../../client-shared/src/file-links.js";
 import { FILE_CHUNK_BYTES, MAX_FILE_BYTES } from "../../protocol/src/files.js";
@@ -12,6 +12,24 @@ import { splitMediaContent } from "../../client-shared/src/audio.js";
 
 const parser = new MarkdownIt({ html: false });
 parser.validateLink = (value) => localFilePath(value) !== null;
+
+async function previewAssetPath(entry: string, asset: string): Promise<string> {
+  const parts = asset.split('/');
+  if (!/\.html?$/i.test(entry) || !/\.(?:html?|css|m?js|json|wasm|svg|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|mp[34]|webm|wav|ogg|glb|gltf|bin)$/i.test(asset) ||
+      /[\\:\x00-\x1f\x7f]/.test(asset) || parts.some(part => !part || part.startsWith('.') || /[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
+    throw new Error("file-not-in-thread");
+  }
+  if (!(await lstat(entry)).isFile()) throw new Error("file-unavailable");
+  const root = await realpath(dirname(entry));
+  let target = root;
+  for (const part of parts) {
+    target = join(target, part);
+    if ((await lstat(target)).isSymbolicLink()) throw new Error("file-not-in-thread");
+  }
+  const resolved = await realpath(target);
+  if (relative(target, resolved) !== "") throw new Error("file-not-in-thread");
+  return resolved;
+}
 
 /** 仅登记官方会话消息中出现的链接；文件字节不进入快照、历史或数据库。 */
 export class FileRegistry {
@@ -53,11 +71,12 @@ export class FileRegistry {
     reference: string,
     offset?: number,
     expectedVersion?: string,
+    previewAsset?: string,
   ): Promise<FilePayload> {
     const normalized = localFilePath(reference, false);
     const path = normalized && this.sources.get(JSON.stringify([threadId, normalized]));
     if (!path) throw new Error("file-not-in-thread");
-    const resolved = await realpath(path);
+    const resolved = previewAsset === undefined ? await realpath(path) : await previewAssetPath(path, previewAsset);
     // 非阻塞打开后检查普通文件，FIFO 等特殊文件不能占住整个读取队列。
     const file = await open(resolved, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
@@ -78,7 +97,7 @@ export class FileRegistry {
           )
           .digest("hex");
       const version = versionFor(stat);
-      const info = { name: fileName(path).slice(0, 255), size: stat.size, version };
+      const info = { name: fileName(previewAsset ?? path).slice(0, 255), size: stat.size, version };
       if (offset === undefined) return info;
       if (version !== expectedVersion) throw new Error("file-changed");
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > stat.size)

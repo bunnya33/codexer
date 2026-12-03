@@ -301,7 +301,7 @@ export const resultSchema = z.object({
 export type CommandResult = z.infer<typeof resultSchema>;
 
 export const deviceMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("device.capabilities"), features: z.array(z.enum(["files", "previews", "project-files", "resources"])).max(4) }),
+  z.object({ type: z.literal("device.capabilities"), features: z.array(z.enum(["files", "previews", "project-files", "resources", "preview-assets"])).max(5) }),
   agentResourcesResponseSchema,
   projectResponseSchema,
   previewResponseSchema,

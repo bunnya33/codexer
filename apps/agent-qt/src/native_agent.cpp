@@ -458,6 +458,8 @@ void Service::relayMessage(const Object &message) {
       supported.append("files");
     if (features.contains("previews"))
       supported.append("previews");
+    if (features.contains("preview-assets"))
+      supported.append("preview-assets");
     if (features.contains("project-files")) supported.append("project-files");
     if (features.contains("resources")) supported.append("resources");
     send({{"type", "device.capabilities"}, {"features", supported}});

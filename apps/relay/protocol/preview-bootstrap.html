@@ -1,5 +1,5 @@
-<base href="@@BASE@@"><script>(()=>{
-    const prefix=@@PREFIX@@,origin=@@ORIGIN@@,page=new URL(@@PATH@@,origin);
+<script>(()=>{
+    const prefix=@@PREFIX@@,origin=@@ORIGIN@@,entryURL=new URL(@@PATH@@,origin);
     window.__CODEXER_PREVIEW_BASE__=prefix;
     // Opaque frames cannot access the host's Storage. Provide a bounded,
     // preview-only substitute before application modules initialize.
@@ -46,13 +46,53 @@
     try{void document.cookie}catch{
       Object.defineProperty(document,'cookie',{get:()=>'',set:()=>{}});
     }
+    function upstreamBase() {
+      const base = document.baseURI || entryURL.href;
+      const relayBase = location.origin + prefix;
+      return base.startsWith(relayBase) ? origin + '/' + base.slice(relayBase.length) : base;
+    }
     const map=value=>{
       try{
-        const u=new URL(String(value),page);
-        const local=u.origin===origin||u.origin===location.origin;
-        if(!local||u.pathname.startsWith(prefix))return value;
+        const u=new URL(value,upstreamBase());
+        if(u.protocol!=='http:'&&u.protocol!=='https:')return value;
+        if(u.origin!==origin&&u.origin!==location.origin)return value;
+        if(u.pathname.startsWith(prefix))return value;
         return prefix+u.pathname.slice(1)+u.search+u.hash;
       }catch{return value}
+    };
+    // Frameworks set these properties after hydration, including URLs returned
+    // by Vite asset modules. Map them before the native setter starts a request.
+    function resourceURL(value) {
+      // Native relative attributes continue to follow later changes to <base>.
+      return /^(?:\/|https?:)/i.test(String(value).trimStart()) ? map(value) : value;
+    }
+    const attributesByTag = new Map();
+    for (const [element, tags, name] of [
+      [window.HTMLImageElement, ['img'], 'src'],
+      [window.HTMLScriptElement, ['script'], 'src'],
+      [window.HTMLLinkElement, ['link'], 'href'],
+      [window.HTMLSourceElement, ['source'], 'src'],
+      [window.HTMLMediaElement, ['audio', 'video'], 'src'],
+      [window.HTMLVideoElement, ['video'], 'poster'],
+      [window.HTMLTrackElement, ['track'], 'src'],
+    ]) {
+      for (const tag of tags) {
+        if (!attributesByTag.has(tag)) attributesByTag.set(tag, new Set());
+        attributesByTag.get(tag).add(name);
+      }
+      const descriptor = element && Object.getOwnPropertyDescriptor(element.prototype, name);
+      if (!descriptor?.set || !descriptor.configurable) continue;
+      Object.defineProperty(element.prototype, name, {
+        ...descriptor,
+        set(value) { descriptor.set.call(this, resourceURL(value)); }
+      });
+    }
+    const setAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function(name, value) {
+      if (this.namespaceURI === 'http://www.w3.org/1999/xhtml' && attributesByTag.get(this.localName)?.has(String(name).toLowerCase())) {
+        value = resourceURL(value);
+      }
+      return setAttribute.call(this, name, value);
     };
     const fetchOriginal=window.fetch;
     window.fetch=(value,options)=>fetchOriginal(value instanceof Request?new Request(new URL(map(value.url),location.href),value):map(value),options);
@@ -61,7 +101,7 @@
     const WS=window.WebSocket;
     window.WebSocket=class extends WS{
       constructor(url,protocols){
-        const u=new URL(url,page);
+        const u=new URL(url,upstreamBase());
         const local=u.origin.replace(/^ws/,'http')===origin||u.host===location.host;
         const proxied=u.pathname.startsWith(prefix);
         const socket=proxied&&u.pathname===prefix+'__socket';

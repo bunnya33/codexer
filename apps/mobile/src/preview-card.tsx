@@ -63,21 +63,26 @@ export function PreviewCard({ reference, deviceId, threadId }: { reference: Prev
         if (reference.kind === 'html') {
           const info = await relay.fileInfo(deviceId, threadId, reference.source, abort.signal);
           if (info.size > filePreviewLimit(info)) throw new Error(filePreviewLimitMessage(info));
-          const html = await previewFile(relay.fileSource(deviceId, threadId, reference.source, info.version), info, abort.signal);
-          if (!abort.signal.aborted) setDocument(buildPreviewDocument(html, nextChannel, state.current));
-        } else {
-          const value = await relay.openPreview(deviceId, threadId, reference.source, nextChannel, state.current, abort.signal);
-          serverSource=value;
-          if (!abort.signal.aborted) {
-            setUrl(value);
-            renewal = setInterval(() => {
-              void relay.renewPreview(value).catch(error => {
-                if (!abort.signal.aborted) { setError(fileError(error)); clearInterval(renewal); }
-              });
-            }, 30000);
+          if (!info.previewAssets) {
+            const html = await previewFile(relay.fileSource(deviceId, threadId, reference.source, info.version), info, abort.signal);
+            if (!abort.signal.aborted) {
+              setDocument(buildPreviewDocument(html, nextChannel, state.current));
+              setLoading(false);
+            }
+            return;
           }
-          else void relay.closePreview(value).catch(()=>{});
         }
+        const value = await relay.openPreview(deviceId, threadId, reference.source, nextChannel, state.current, abort.signal, reference.kind);
+        serverSource=value;
+        if (!abort.signal.aborted) {
+          setUrl(value);
+          renewal = setInterval(() => {
+            void relay.renewPreview(value).catch(error => {
+              if (!abort.signal.aborted) { setError(fileError(error)); clearInterval(renewal); }
+            });
+          }, 30000);
+        }
+        else void relay.closePreview(value).catch(()=>{});
         if (!abort.signal.aborted) setLoading(false);
       } catch (error) { if (!abort.signal.aborted) { setLoading(false); setError(fileError(error)); } }
     })();
@@ -143,7 +148,7 @@ export function PreviewCard({ reference, deviceId, threadId }: { reference: Prev
     {annotating && <View style={ps.annotation}><Text style={ps.link}>点击预览中的元素，选择要调整的位置。</Text></View>}
     {selection && <View style={ps.annotation}><Text style={ps.muted}>已选择 {selection.tag}：{selection.text || selection.selector}</Text><Pressable accessibilityRole="button" onPress={() => setFeedback('')}><Text style={ps.link}>反馈这个元素</Text></Pressable></View>}
     <View style={expanded && ps.fullPreview}>
-      {!enabled ? <View style={ps.status}><Pressable accessibilityRole="button" accessibilityLabel={`打开预览 ${reference.title}`} onPress={() => setEnabled(true)}><Text style={ps.link}>打开预览</Text></Pressable><Text style={ps.muted}>点击后加载并运行网页</Text></View> : loading ? <View style={[ps.status, expanded && ps.fullStatus]}><ActivityIndicator color={c.accent} /><Text style={ps.muted}>正在从电脑加载预览…</Text></View> : error ? <View style={[ps.status, expanded && ps.fullStatus]}><Text style={ps.error}>{error}</Text><Pressable accessibilityRole="button" onPress={() => setRevision(value => value + 1)}><Text style={ps.link}>重试</Text></Pressable></View> : (
+      {!enabled ? <View style={ps.status}><Pressable accessibilityRole="button" accessibilityLabel={`打开预览 ${reference.title}`} onPress={() => setEnabled(true)}><Text style={ps.link}>打开预览</Text></Pressable><Text style={ps.muted}>{reference.kind === 'html' ? '打开后，网页可加载同目录及子目录中的网页资源' : '点击后加载并运行网页'}</Text></View> : loading ? <View style={[ps.status, expanded && ps.fullStatus]}><ActivityIndicator color={c.accent} /><Text style={ps.muted}>正在从电脑加载预览…</Text></View> : error ? <View style={[ps.status, expanded && ps.fullStatus]}><Text style={ps.error}>{error}</Text><Pressable accessibilityRole="button" onPress={() => setRevision(value => value + 1)}><Text style={ps.link}>重试</Text></Pressable></View> : (
         <View
           style={[ps.viewport, expanded ? ps.fullPreview : { height: rotation ? 280 : height }]}
           onLayout={({ nativeEvent: { layout } }) => setViewport(previous =>

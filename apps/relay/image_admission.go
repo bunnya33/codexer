@@ -14,6 +14,12 @@ type imageAdmission struct {
 // A twenty-picture message must wait for the existing four transfer slots,
 // without increasing the number of full image responses buffered by an Agent.
 func (s *Server) admitImage(ctx context.Context, device string) func() {
+	return s.admitPreviewRead(ctx, device, "image")
+}
+
+// Browsers request a page's styles, modules and images concurrently. Queue
+// these reads before they reach the four per-device transfer slots.
+func (s *Server) admitPreviewRead(ctx context.Context, device, kind string) func() {
 	s.mu.Lock()
 	if s.imageQueue == nil {
 		s.imageQueue = map[string]*imageAdmission{}
@@ -22,7 +28,7 @@ func (s *Server) admitImage(ctx context.Context, device string) func() {
 	entry := s.imageQueue[device]
 	if s.imageQueueRefs >= 96 || entry != nil && entry.refs >= 24 {
 		s.mu.Unlock()
-		fail(429, "images-busy")
+		fail(429, kind+"s-busy")
 	}
 	if entry == nil {
 		entry = &imageAdmission{slots: make(chan struct{}, 4)}
@@ -64,9 +70,9 @@ func (s *Server) admitImage(ctx context.Context, device string) func() {
 		case slots <- struct{}{}:
 		case <-wait.Done():
 			if ctx.Err() != nil {
-				fail(499, "image-cancelled")
+				fail(499, kind+"-cancelled")
 			}
-			fail(504, "image-timeout")
+			fail(504, kind+"-timeout")
 		case <-s.ctx.Done():
 			fail(503, "relay-closing")
 		}

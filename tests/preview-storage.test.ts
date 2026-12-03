@@ -9,7 +9,7 @@ function frame(saved:Record<string,unknown>={}) {
   const win=dom.window;
   for(const area of ['localStorage','sessionStorage'])Object.defineProperty(win,area,{configurable:true,get:()=>{throw new win.DOMException('Opaque sandbox','SecurityError');}});
   Object.assign(win,{TextEncoder,fetch:async(url:string,options:RequestInit)=>{requests.push({url,options});return {ok:true};}});
-  const text=bootstrap.replace('@@BASE@@','/v1/previews/test/').replace('@@PREFIX@@',JSON.stringify('/v1/previews/test/')).replace('@@ORIGIN@@',JSON.stringify('http://localhost:5173')).replace('@@PATH@@',JSON.stringify('/')).replace('@@STORAGE@@',JSON.stringify(saved));
+  const text=bootstrap.replace('@@PREFIX@@',JSON.stringify('/v1/previews/test/')).replace('@@ORIGIN@@',JSON.stringify('http://localhost:5173')).replace('@@PATH@@',JSON.stringify('/')).replace('@@STORAGE@@',JSON.stringify(saved));
   win.eval(text.match(/<script>([\s\S]*)<\/script>/)![1]!);
   return {win,requests,close:()=>win.close()};
 }

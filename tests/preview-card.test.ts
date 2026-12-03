@@ -10,7 +10,7 @@ beforeAll(async () => {
     import {flushSync} from 'react-dom';
     import {PreviewCard} from './apps/mobile/src/preview-card';
     const root=createRoot(document.getElementById('root'));
-    window.mount=()=>flushSync(()=>root.render(<>{Array.from({length:25},(_,i)=><PreviewCard key={i} deviceId="pc" threadId="thread" reference={{kind:'server',source:'http://localhost:5173/'+i,title:'Page '+i}}/>)}</>));
+    window.mount=()=>flushSync(()=>root.render(<>{Array.from({length:25},(_,i)=><PreviewCard key={i} deviceId="pc" threadId="thread" reference={i===24 ? {kind:'html',source:'/project/page.html',title:'File'} : {kind:'server',source:'http://localhost:5173/'+i,title:'Page '+i}}/>)}</>));
     window.unmount=()=>flushSync(()=>root.unmount()); window.mount();
   `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, outdir: '.local/preview-card-test', platform: 'browser', format: 'iife', jsx: 'automatic',
     resolveExtensions: ['.web.tsx','.web.ts','.web.js','.tsx','.ts','.jsx','.js','.json'], nodePaths: [resolve('apps/mobile/node_modules')], alias: {'react-native':'react-native-web'},
@@ -30,6 +30,7 @@ function fixture(delayed = false) {
     window.addEventListener('error',event=>errors.push(event.error));
     Object.assign(window,{fixtureRelay:{
       previewStateKey: (_device:string,_thread:string,source:string)=>source,
+      fileInfo: async()=>({size:128,previewAssets:true}),
       openPreview: (_device:string,_thread:string,source:string,channel:string,_state:unknown,signal:AbortSignal)=>{
         const uri='http://preview.test/v1/previews/'+String(opened.length).padStart(64,'0')+'/';opened.push({source,channel,signal,uri});
         return delayed?new Promise<string>(resolve=>{complete=()=>resolve(uri);}):Promise.resolve(uri);
@@ -65,6 +66,22 @@ it('aborts a pending open when unmounted and releases a late capability',async()
     app.unmount();expect(app.opened[0]!.signal.aborted).toBe(true);app.complete();
     await vi.waitFor(()=>expect(app.closed).toEqual([app.opened[0]!.uri]));expect(app.errors).toEqual([]);
   }finally{app.dom.window.close();}
+});
+
+it('opens a multi-file HTML card as a leased URL without fetching a separate source document',async()=>{
+  const app=fixture();
+  try {
+    app.click('打开预览 File');
+    const frame=await vi.waitFor(()=>{
+      const preview=app.dom.window.document.querySelector('iframe');
+      expect(preview).not.toBeNull();
+      return preview!;
+    });
+    expect(app.opened[0]!.source).toBe('/project/page.html');
+    expect(frame.src).toBe(app.opened[0]!.uri);
+    app.click('关闭预览');
+    await vi.waitFor(()=>expect(app.closed).toEqual([frame.src]));
+  } finally {app.unmount();app.dom.window.close();}
 });
 
 it('rotates the live preview through four positions without reloading the page', async () => {
