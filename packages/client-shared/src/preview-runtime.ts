@@ -16,6 +16,20 @@ export function buildPreviewDocument(html: string, channel: string, state: Widge
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`;
 }
 
+export function previewNavigationAllowed(entry: string | undefined, requested: string): boolean {
+  if (requested === 'about:blank' || requested === 'about:srcdoc') return true;
+  if (!entry) return false;
+  try {
+    const source = new URL(entry);
+    const target = new URL(requested);
+    const previewPath = source.pathname.match(/^\/v1\/previews\/[a-f0-9]{64}\//)?.[0];
+    return !!previewPath && (source.protocol === 'http:' || source.protocol === 'https:') &&
+      target.origin === source.origin && !target.username && !target.password && target.pathname.startsWith(previewPath);
+  } catch {
+    return false;
+  }
+}
+
 /** Native WebView receives a trusted shell; untrusted content stays inside a sandboxed frame. */
 export function nativePreviewShell(document: string, channel: string, remote = false, expanded = false, deferred = false): string {
   const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');

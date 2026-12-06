@@ -113,21 +113,21 @@ func previewAssetSources(r *http.Request, token string) string {
 	return "http://" + path + " https://" + path
 }
 
-func previewFrameSources(local string, shared bool) string {
-	if shared || local == "" {
+func previewFrameSources(local string, allowFrames bool) string {
+	if !allowFrames || local == "" {
 		return "'none'"
 	}
 	return local
 }
 
-func previewResponseCSP(local string, shared bool) string {
-	return "sandbox allow-scripts allow-forms; default-src 'self' " + local + " data: blob: https:; script-src 'self' " + local + " 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' " + local + " 'unsafe-inline' https:; connect-src 'self' " + local + " ws: wss: https:; frame-src " + previewFrameSources(local, shared) + "; object-src 'none'"
+func previewResponseCSP(local string, allowFrames bool) string {
+	return "sandbox allow-scripts allow-forms; default-src 'self' " + local + " data: blob: https:; script-src 'self' " + local + " 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' " + local + " 'unsafe-inline' https:; connect-src 'self' " + local + " ws: wss: https:; frame-src " + previewFrameSources(local, allowFrames) + "; object-src 'none'"
 }
 
-func previewDocument(text, channel string, state M, local string, shared bool) string {
+func previewDocument(text, channel string, state M, local string, allowFrames bool) string {
 	assets := "https://cdnjs.cloudflare.com https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com https://fonts.gstatic.com https://fonts.bunny.net"
 	self := "'self' " + local
-	csp := "default-src 'none'; script-src " + self + " 'unsafe-inline' 'unsafe-eval' " + assets + "; style-src " + self + " 'unsafe-inline' " + assets + "; img-src " + self + " data: blob: " + assets + "; font-src " + self + " data: " + assets + "; media-src " + self + " data: blob: " + assets + "; connect-src " + self + " ws: wss: " + assets + "; frame-src " + previewFrameSources(local, shared) + "; object-src 'none'; base-uri " + self + "; form-action " + self
+	csp := "default-src 'none'; script-src " + self + " 'unsafe-inline' 'unsafe-eval' " + assets + "; style-src " + self + " 'unsafe-inline' " + assets + "; img-src " + self + " data: blob: " + assets + "; font-src " + self + " data: " + assets + "; media-src " + self + " data: blob: " + assets + "; connect-src " + self + " ws: wss: " + assets + "; frame-src " + previewFrameSources(local, allowFrames) + "; object-src 'none'; base-uri " + self + "; form-action " + self
 	var value any
 	if state != nil {
 		value = state
@@ -415,7 +415,6 @@ func (s *Server) previewHTTP(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	prefix := "/v1/previews/" + token + "/"
 	localAssets := previewAssetSources(r, token)
-	shared := p.Principal.Share != ""
 	path := "/" + strings.TrimPrefix(r.URL.EscapedPath(), prefix)
 	if r.URL.RawQuery != "" {
 		path += "?" + r.URL.RawQuery
@@ -469,7 +468,7 @@ func (s *Server) previewHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", previewResponseCSP(localAssets, shared))
+		w.Header().Set("Content-Security-Policy", previewResponseCSP(localAssets, true))
 		if loc := str(responseHeaders["location"]); loc != "" {
 			base, _ := url.Parse(p.Origin + path)
 			u, e := base.Parse(loc)
@@ -567,7 +566,7 @@ func (s *Server) previewHTTP(w http.ResponseWriter, r *http.Request) {
 						p.mu.Unlock()
 						text := rewritePreview(string(chunks), kind, prefix, p.Origin, path, storage)
 						if strings.Contains(kind, "text/html") {
-							text = previewDocument(text, p.Channel, p.State, localAssets, shared)
+							text = previewDocument(text, p.Channel, p.State, localAssets, true)
 						}
 						chunks = []byte(text)
 					}

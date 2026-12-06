@@ -18,7 +18,8 @@ it('shares live pages and HTML with stable keys, independent guests, revocation,
     else if(req.url==='/api'){res.setHeader('content-type','application/json');res.end(JSON.stringify({cookie:req.headers.cookie??'',authorization:req.headers.authorization??''}));}
     else if(req.url==='/src/main.js'){res.setHeader('content-type','application/javascript');res.end('import "/src/other.js";');}
     else if(req.url==='/logo.svg'){res.setHeader('content-type','image/svg+xml');res.end('<svg/>');}
-    else{res.setHeader('content-type','text/html');res.end('<html><head></head><body><h1>共享端口</h1><script src="/src/main.js"></script><img src="/logo.svg"></body></html>');}
+    else if(req.url==='/details.html'){res.setHeader('content-type','text/html');res.end('<h2>共享详情</h2>');}
+    else{res.setHeader('content-type','text/html');res.end('<html><head></head><body><h1>共享端口</h1><script src="/src/main.js"></script><img src="/logo.svg"><iframe src="/details.html"></iframe></body></html>');}
   });
   const sockets=new WebSocketServer({server:upstream});sockets.on('connection',ws=>ws.on('message',bytes=>ws.send(bytes)));
   await new Promise<void>(done=>upstream.listen(0,'127.0.0.1',done));
@@ -59,6 +60,12 @@ it('shares live pages and HTML with stable keys, independent guests, revocation,
     const reload=await app.inject({url:share.path+'/',headers:{cookie:guestCookie}});
     expect(reload.statusCode).toBe(200);expect(reload.body.match(/<iframe[^>]+src="([^"]+)"/)![1]).toBe(visitor.body.match(/<iframe[^>]+src="([^"]+)"/)![1]);
     const html=await app.inject({url:first});expect(html.statusCode).toBe(200);expect(html.body).toContain(prefix+'src/main.js');expect(html.body).toContain('共享端口');
+    const frameSources=`frame-src ${base}${prefix} ${base.replace(/^http:/,'https:')}${prefix};`;
+    expect(html.headers['content-security-policy']).toContain(frameSources);
+    expect(html.body).toContain(frameSources);
+    expect(html.body).toContain(`<iframe src="${prefix}details.html">`);
+    const details=await app.inject({url:prefix+'details.html'});
+    expect(details.statusCode).toBe(200);expect(details.body).toContain('共享详情');
     expect((await app.inject({url:prefix+'src/main.js'})).body).toContain(prefix+'src/other.js');
     expect((await app.inject({url:prefix+'logo.svg'})).body).toBe('<svg/>');
     await app.inject({url:prefix+'cookie'});
@@ -78,7 +85,9 @@ it('shares live pages and HTML with stable keys, independent guests, revocation,
     expect((await create()).json().path).toBe(share.path);
     const rotated=(await create('server',source,true)).json();expect(rotated.path).not.toBe(share.path);expect((await app.inject({url:share.path})).statusCode).toBe(410);
     const htmlShare=await create('html',htmlPath);expect(htmlShare.statusCode).toBe(200);const fileFrame=await frame(htmlShare.json().path);
-    expect((await app.inject({url:fileFrame})).body).toContain('共享页面第一版');
+    const singleFile=await app.inject({url:fileFrame});
+    expect(singleFile.body).toContain('共享页面第一版');
+    expect(singleFile.headers['content-security-policy']).toContain("frame-src 'none';");
     await writeFile(htmlPath,'<h1>共享页面第二版</h1>');expect((await app.inject({url:fileFrame})).body).toContain('共享页面第二版');
     await writeFile(htmlPath,'<h1>大页面</h1>'+' '.repeat(3*1024*1024));
     expect((await create('html',htmlPath)).statusCode).toBe(200);

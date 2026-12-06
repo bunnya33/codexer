@@ -1,7 +1,19 @@
 import { expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { buildPreviewDocument, nativePreviewShell } from '../packages/client-shared/src/preview-runtime.js';
+import { buildPreviewDocument, nativePreviewShell, previewNavigationAllowed } from '../packages/client-shared/src/preview-runtime.js';
 import { rewritePreviewContent } from './go-preview.js';
+
+it('lets native previews navigate to a sibling directory in the same Relay preview', () => {
+  const origin = 'http://relay.example:8899';
+  const preview = `${origin}/v1/previews/${'a'.repeat(64)}/`;
+  const entry = `${preview}ui-references/collection-preview/index.html?mode=app`;
+  expect(previewNavigationAllowed(entry, preview+'ui-references/stringers/index.html#style')).toBe(true);
+  expect(previewNavigationAllowed(entry, preview)).toBe(true);
+  expect(previewNavigationAllowed(entry, `${origin}/v1/previews/${'b'.repeat(64)}/index.html`)).toBe(false);
+  expect(previewNavigationAllowed(entry, preview.replace(origin, 'https://other.example')+'index.html')).toBe(false);
+  expect(previewNavigationAllowed(undefined, 'about:srcdoc')).toBe(true);
+  expect(previewNavigationAllowed(undefined, preview)).toBe(false);
+});
 
 it.each([false, true])('keeps native fullscreen previews at viewport height while forwarding interactions (remote=%s)', remote => {
   const messages: Record<string, unknown>[] = [];

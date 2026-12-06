@@ -396,7 +396,8 @@ func (s *Server) servePreviewFile(w http.ResponseWriter, r *http.Request, p *Pre
 	asset := r.PathValue("path")
 	fields := M{"path": p.FilePath}
 	kind := "text/html"
-	if p.Principal.Share == "" {
+	shared := p.Principal.Share != ""
+	if !shared {
 		if strings.HasSuffix(asset, "/") || asset == "" {
 			asset += "index.html"
 		}
@@ -419,18 +420,17 @@ func (s *Server) servePreviewFile(w http.ResponseWriter, r *http.Request, p *Pre
 	info := s.requestTransfer(r, p.Principal, "file", fields)
 	size := num(info["size"])
 	if size > s.previewMaxBytes() {
-		if p.Principal.Share != "" {
+		if shared {
 			fail(413, "preview-html-too-large")
 		}
 		fail(413, "file-preview-too-large")
 	}
 	local := previewAssetSources(r, token)
-	shared := p.Principal.Share != ""
 	w.Header().Set("Content-Type", kind)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", previewResponseCSP(local, shared))
+	w.Header().Set("Content-Security-Policy", previewResponseCSP(local, !shared))
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if r.Method == "HEAD" {
 		s.previewFor(token)
@@ -455,7 +455,7 @@ func (s *Server) servePreviewFile(w http.ResponseWriter, r *http.Request, p *Pre
 			fail(422, "invalid-preview-html")
 		}
 		text := string(content)
-		if p.Principal.Share == "" {
+		if !shared {
 			prefix := "/v1/previews/" + token + "/"
 			p.mu.Lock()
 			storage := p.Storage
@@ -463,7 +463,7 @@ func (s *Server) servePreviewFile(w http.ResponseWriter, r *http.Request, p *Pre
 			text = rewritePreview(text, kind, prefix, p.Origin, strings.TrimPrefix(r.URL.RequestURI(), strings.TrimSuffix(prefix, "/")), storage)
 		}
 		if kind == "text/html" {
-			text = previewDocument(text, p.Channel, p.State, local, shared)
+			text = previewDocument(text, p.Channel, p.State, local, !shared)
 		}
 		content = []byte(text)
 		w.Header().Set("Content-Type", kind+"; charset=utf-8")

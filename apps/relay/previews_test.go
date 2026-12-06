@@ -22,12 +22,12 @@ func TestPreviewPolicyAllowsScopedResourcesBehindHTTPSProxy(t *testing.T) {
 			r.Header.Set("X-Forwarded-Proto", "https")
 			r.Header.Set("X-Forwarded-Host", "untrusted.example; script-src *")
 			local := previewAssetSources(r, token)
-			document := previewDocument("<html><head></head></html>", "test", nil, local, false)
+			document := previewDocument("<html><head></head></html>", "test", nil, local, true)
 			meta := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]*)">`).FindStringSubmatch(document)
 			if len(meta) != 2 {
 				t.Fatal("missing escaped document policy")
 			}
-			policies := []string{previewResponseCSP(local, false), html.UnescapeString(meta[1])}
+			policies := []string{previewResponseCSP(local, true), html.UnescapeString(meta[1])}
 			for i, policy := range policies {
 				directives := map[string][]string{}
 				for _, directive := range strings.Split(policy, ";") {
@@ -67,12 +67,12 @@ func TestPreviewPolicyAllowsScopedResourcesBehindHTTPSProxy(t *testing.T) {
 	}
 }
 
-func TestSharedPreviewPolicyBlocksFrameSources(t *testing.T) {
+func TestSingleFileSharePolicyBlocksFrameSources(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://relay.example/", nil)
 	local := previewAssetSources(r, strings.Repeat("a", 64))
-	if !strings.Contains(previewResponseCSP(local, true), "frame-src 'none';") ||
-		!strings.Contains(html.UnescapeString(previewDocument("<html><head></head></html>", "test", nil, local, true)), "frame-src 'none';") {
-		t.Fatal("public shares must block nested frames")
+	if !strings.Contains(previewResponseCSP(local, false), "frame-src 'none';") ||
+		!strings.Contains(html.UnescapeString(previewDocument("<html><head></head></html>", "test", nil, local, false)), "frame-src 'none';") {
+		t.Fatal("single-file shares must block nested frames")
 	}
 }
 
