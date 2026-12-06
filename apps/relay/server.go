@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"github.com/gorilla/websocket"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 	"io"
@@ -106,6 +107,10 @@ func New(store *Store, options Options) (*Server, error) {
 			return nil, e
 		}
 		s.schemas[name] = compiled
+	}
+	if err := s.mobileOTARoutes(); err != nil {
+		cancel()
+		return nil, fmt.Errorf("load mobile OTA source: %w", err)
 	}
 	s.updates = NewUpdates(options.Version, options.UpdateDir, options.UpdateStatus)
 	var uploadErr error

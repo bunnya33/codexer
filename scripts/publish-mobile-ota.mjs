@@ -14,6 +14,7 @@ const { values } = parseArgs({
     "output-dir": { type: "string" },
     "archive-dir": { type: "string" },
     "relay-url": { type: "string" },
+    "source-version": { type: "string" },
     "release-label": { type: "string" },
     platform: { type: "string", default: "all" },
   },
@@ -24,7 +25,7 @@ if (
   !["ios", "android", "all"].includes(values.platform)
 ) {
   throw new Error(
-    "Usage: node scripts/publish-mobile-ota.mjs --relay-url <http(s)://relay> --output-dir <mobile-ota> [--platform ios|android|all] [--archive-dir <dir>] [--release-label <label>]",
+    "Usage: node scripts/publish-mobile-ota.mjs --relay-url <http(s)://relay> --output-dir <mobile-ota> [--source-version <id>] [--platform ios|android|all] [--archive-dir <dir>] [--release-label <label>]",
   );
 }
 const { updates } = getConfig(project).exp;
@@ -54,13 +55,20 @@ if (
 ) {
   throw new Error("--relay-url must be an HTTP(S) Relay origin");
 }
-const { version: relayVersion } = JSON.parse(
-  await readFile(join(import.meta.dirname, "../package.json"), "utf8"),
-);
-if (!/^\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(relayVersion))
-  throw new Error("Unsupported Relay version");
+let sourceVersion = values["source-version"];
+if (sourceVersion === undefined) {
+  const response = await fetch(new URL("/v1/mobile-ota/status", relay), {
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Unable to read the Relay OTA source (HTTP ${response.status})`);
+  const status = await response.json();
+  sourceVersion = status.sourceVersion ?? status.relayVersion;
+}
+if (typeof sourceVersion !== "string" || !/^\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(sourceVersion))
+  throw new Error("Invalid OTA source version");
 const manifestUrl = new URL("/v1/mobile-ota/manifest", relay.origin);
-manifestUrl.searchParams.set("relayVersion", relayVersion);
+manifestUrl.searchParams.set("relayVersion", sourceVersion);
 const assetBase = new URL("assets/", manifestUrl);
 const expo = join(dirname(require.resolve("expo/package.json")), "bin/cli");
 const updatesCli = join(dirname(require.resolve("expo-updates/package.json")), "bin/cli.js");
@@ -78,7 +86,7 @@ async function writeAtomic(destination, bytes) {
 
 async function packageForAdmin(platform, runtimeVersion, id, signed, hashes) {
   const source = join(staging, platform + "-archive");
-  const manifestDirectory = join(source, relayVersion, platform);
+  const manifestDirectory = join(source, sourceVersion, platform);
   await mkdir(manifestDirectory, { recursive: true });
   await mkdir(join(source, "assets"));
   await writeFile(join(source, "certificate.pem"), certificate.toString());
@@ -87,11 +95,11 @@ async function packageForAdmin(platform, runtimeVersion, id, signed, hashes) {
     await copyFile(join(output, "assets", hash), join(source, "assets", hash));
   }
   await mkdir(archiveDir, { recursive: true });
-  const archive = join(archiveDir, `frogcoder-ota-${relayVersion}-${platform}-${id}.tar.gz`);
+  const archive = join(archiveDir, `frogcoder-ota-${sourceVersion}-${platform}-${id}.tar.gz`);
   const temporary = archive + ".tmp";
   try {
     execFileSync("tar", [
-      "--format=ustar", "-czf", temporary, "-C", source, "certificate.pem", relayVersion, "assets",
+      "--format=ustar", "-czf", temporary, "-C", source, "certificate.pem", sourceVersion, "assets",
     ], { stdio: "inherit" });
     await rename(temporary, archive);
   } finally {
@@ -153,9 +161,9 @@ async function publish(platform) {
   if (Buffer.byteLength(body) > 512 * 1024) throw new Error("Update manifest is too large");
   const signature = sign("sha256", Buffer.from(body), privateKey).toString("base64");
   const signed = JSON.stringify({ manifest, signature });
-  await mkdir(join(output, relayVersion, platform), { recursive: true });
+  await mkdir(join(output, sourceVersion, platform), { recursive: true });
   await writeAtomic(
-    join(output, relayVersion, platform, runtimeVersion + ".json"),
+    join(output, sourceVersion, platform, runtimeVersion + ".json"),
     signed,
   );
   if (archiveDir) await packageForAdmin(platform, runtimeVersion, manifest.id, signed, hashes);

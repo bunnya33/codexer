@@ -121,7 +121,6 @@ function MobileOTAReleases() {
         <div className="page-head">
           <div>
             <h2>生效的热更新</h2>
-            {catalog && <p className="muted">Relay {catalog.relayVersion}</p>}
           </div>
           <button disabled={pending} onClick={() => void run("refresh")}>
             <RefreshCw size={16} />刷新列表
@@ -156,7 +155,7 @@ function MobileOTAReleases() {
             </table>
           </div>
         )}
-        {catalog && !rows.length && <p className="empty">当前 Relay 版本暂无热更新</p>}
+        {catalog && !rows.length && <p className="empty">暂无热更新</p>}
         {pending && action === "refresh" && !catalog && <p className="empty" role="status">正在读取热更新</p>}
         {catalog && catalog.invalid > 0 && <p className="footnote">服务器上有 {catalog.invalid} 份无法读取的热更新清单。</p>}
       </section>

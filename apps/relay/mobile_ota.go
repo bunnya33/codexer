@@ -14,9 +14,43 @@ import (
 
 var otaRuntime = regexp.MustCompile(`^[a-f0-9]{40}$`)
 var otaAsset = regexp.MustCompile(`^[a-f0-9]{64}$`)
-var otaRelayVersion = regexp.MustCompile(`^[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}$`)
+var otaSourceVersion = regexp.MustCompile(`^[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}$`)
 
 const maxOTAManifestBytes = 1024 * 1024
+
+// Existing mobile apps require a version-shaped token in the signed update URL.
+// Keep the last published namespace on upgrade, then pin it across Relay releases.
+func mobileOTASource(directory string) (string, error) {
+	const defaultSource = "0.3.83"
+	path := filepath.Join(directory, "source.json")
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var source string
+		if json.Unmarshal(raw, &source) != nil || !otaSourceVersion.MatchString(source) {
+			return "", errors.New("invalid mobile OTA source")
+		}
+		return source, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+
+	entries, err := os.ReadDir(directory)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	var source string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() && otaSourceVersion.MatchString(name) && (source == "" || Newer(name, source)) {
+			source = name
+		}
+	}
+	if source == "" {
+		source = defaultSource
+	}
+	return source, AtomicJSON(path, source, 0o644)
+}
 
 type otaSignedManifest struct {
 	Manifest  json.RawMessage
@@ -40,16 +74,20 @@ func (update otaSignedManifest) signatureBytes() ([]byte, error) {
 	return signature, nil
 }
 
-func (s *Server) mobileOTARoutes() {
-	version := s.Options.Version
-	if s.Options.DataDir == "" || !otaRelayVersion.MatchString(version) {
-		return
+func (s *Server) mobileOTARoutes() error {
+	if s.Options.DataDir == "" {
+		return nil
 	}
 	root := filepath.Join(s.Options.DataDir, "mobile-ota")
-	s.adminMobileOTARoutes(root, version)
+	source, err := mobileOTASource(root)
+	if err != nil {
+		return err
+	}
+	s.adminMobileOTARoutes(root, source)
 	s.mux.HandleFunc("GET /v1/mobile-ota/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, M{"relayVersion": version})
+		// Older apps use relayVersion to reconstruct the previously signed URL.
+		writeJSON(w, http.StatusOK, M{"sourceVersion": source, "relayVersion": source})
 	})
 	s.mux.HandleFunc("GET /v1/mobile-ota/manifest", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -58,12 +96,11 @@ func (s *Server) mobileOTARoutes() {
 		w.Header().Add("Vary", "Expo-Platform, Expo-Runtime-Version")
 		platform := r.Header.Get("Expo-Platform")
 		runtime := r.Header.Get("Expo-Runtime-Version")
-		if r.URL.Query().Get("relayVersion") != version ||
-			(platform != "ios" && platform != "android") || !otaRuntime.MatchString(runtime) {
+		if r.URL.Query().Get("relayVersion") != source || !otaPlatform(platform) || !otaRuntime.MatchString(runtime) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		file, err := os.OpenInRoot(root, filepath.Join(version, platform, runtime+".json"))
+		file, err := os.OpenInRoot(root, filepath.Join(source, platform, runtime+".json"))
 		if errors.Is(err, fs.ErrNotExist) {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -106,4 +143,5 @@ func (s *Server) mobileOTARoutes() {
 		w.Header().Set("ETag", `"`+hash+`"`)
 		http.ServeContent(w, r, hash, info.ModTime(), file)
 	})
+	return nil
 }

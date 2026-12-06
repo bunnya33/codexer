@@ -67,8 +67,8 @@ func otaReleaseInfo(update otaSignedManifest, platform, runtime string) (otaMani
 	return manifest, true
 }
 
-func otaActiveRelease(root *os.Root, version, platform, runtime string) (otaRelease, error) {
-	file, err := root.Open(filepath.Join(version, platform, runtime+".json"))
+func otaActiveRelease(root *os.Root, source, platform, runtime string) (otaRelease, error) {
+	file, err := root.Open(filepath.Join(source, platform, runtime+".json"))
 	if err != nil {
 		return otaRelease{}, err
 	}
@@ -86,7 +86,7 @@ func otaPlatform(platform string) bool {
 	return platform == "android" || platform == "ios"
 }
 
-func (s *Server) adminMobileOTARoutes(directory, version string) {
+func (s *Server) adminMobileOTARoutes(directory, source string) {
 	const endpoint = "/v1/admin/mobile-ota"
 	const publishScope = "publish:clients:write"
 	var write sync.Mutex
@@ -96,14 +96,14 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 		invalid := 0
 		root, err := os.OpenRoot(directory)
 		if errors.Is(err, fs.ErrNotExist) {
-			return M{"relayVersion": version, "releases": releases, "invalid": invalid}
+			return M{"sourceVersion": source, "relayVersion": source, "releases": releases, "invalid": invalid}
 		}
 		if err != nil {
 			fail(500, "ota-storage-error")
 		}
 		defer root.Close()
 		for _, platform := range []string{"android", "ios"} {
-			folder, err := root.Open(filepath.Join(version, platform))
+			folder, err := root.Open(filepath.Join(source, platform))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -120,7 +120,7 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 				if !ok || !otaRuntime.MatchString(runtime) || !entry.Type().IsRegular() {
 					continue
 				}
-				release, err := otaActiveRelease(root, version, platform, runtime)
+				release, err := otaActiveRelease(root, source, platform, runtime)
 				switch {
 				case errors.Is(err, fs.ErrNotExist):
 					// A concurrent filesystem publisher may have removed the manifest.
@@ -133,7 +133,7 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 				}
 			}
 		}
-		return M{"relayVersion": version, "releases": releases, "invalid": invalid}
+		return M{"sourceVersion": source, "relayVersion": source, "releases": releases, "invalid": invalid}
 	})
 	s.route("PUT "+endpoint, publishScope, func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 		name, expected := r.URL.Query().Get("name"), r.URL.Query().Get("sha256")
@@ -167,11 +167,11 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 		}
 		defer os.RemoveAll(staging)
 		digest := sha256.New()
-		bundle := readOTAUpload(io.TeeReader(upload, digest), staging, version)
+		bundle := readOTAUpload(io.TeeReader(upload, digest), staging, source)
 		if expected != "" && hex.EncodeToString(digest.Sum(nil)) != expected {
 			fail(400, "checksum-mismatch")
 		}
-		if name != "" && name != "frogcoder-ota-"+version+"-"+bundle.Platform+"-"+bundle.ID+".tar.gz" {
+		if name != "" && name != "frogcoder-ota-"+source+"-"+bundle.Platform+"-"+bundle.ID+".tar.gz" {
 			fail(400, "invalid-ota-package")
 		}
 
@@ -186,7 +186,7 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 			fail(500, "ota-storage-error")
 		}
 		defer root.Close()
-		active, err := otaActiveRelease(root, version, bundle.Platform, bundle.RuntimeVersion)
+		active, err := otaActiveRelease(root, source, bundle.Platform, bundle.RuntimeVersion)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrInvalid) {
 			fail(500, "ota-storage-error")
 		}
@@ -239,11 +239,11 @@ func (s *Server) adminMobileOTARoutes(directory, version string) {
 			fail(500, "ota-storage-error")
 		}
 		defer root.Close()
-		release, err := otaActiveRelease(root, version, platform, runtime)
+		release, err := otaActiveRelease(root, source, platform, runtime)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) || err == nil && release.ID != id {
 			fail(409, "ota-changed")
 		}
-		if err != nil || root.Remove(filepath.Join(version, platform, runtime+".json")) != nil {
+		if err != nil || root.Remove(filepath.Join(source, platform, runtime+".json")) != nil {
 			fail(500, "ota-storage-error")
 		}
 		return M{"ok": true}
@@ -265,7 +265,7 @@ func otaUploadReadFailure(err error) {
 	fail(400, "ota-incomplete")
 }
 
-func readOTAUpload(upload io.Reader, staging, version string) otaUpload {
+func readOTAUpload(upload io.Reader, staging, source string) otaUpload {
 	compressed, err := gzip.NewReader(bufio.NewReader(upload))
 	if err != nil {
 		otaUploadReadFailure(err)
@@ -297,8 +297,8 @@ func readOTAUpload(upload io.Reader, staging, version string) otaUpload {
 		switch {
 		case header.Name == "certificate.pem" && cert == nil && header.Size <= 32*1024:
 			cert, err = io.ReadAll(archive)
-		case len(parts) == 3 && otaRelayVersion.MatchString(parts[0]) && otaPlatform(parts[1]) && bundle.signed == nil && header.Size <= maxOTAManifestBytes:
-			if parts[0] != version {
+		case len(parts) == 3 && otaSourceVersion.MatchString(parts[0]) && otaPlatform(parts[1]) && bundle.signed == nil && header.Size <= maxOTAManifestBytes:
+			if parts[0] != source {
 				fail(409, "ota-relay-version")
 			}
 			var ok bool
@@ -331,7 +331,7 @@ func readOTAUpload(upload io.Reader, staging, version string) otaUpload {
 		fail(400, "invalid-ota-package")
 	}
 	manifest, valid := otaReleaseInfo(update, platform, runtime)
-	if !valid || len(manifest.Label) > 120 || !validOTAAssets(manifest, version, bundle.assets) {
+	if !valid || len(manifest.Label) > 120 || !validOTAAssets(manifest, source, bundle.assets) {
 		fail(400, "invalid-ota-package")
 	}
 	if !verifyOTAUploadSignature(cert, update) {
@@ -341,7 +341,7 @@ func readOTAUpload(upload io.Reader, staging, version string) otaUpload {
 		fail(500, "ota-storage-error")
 	}
 	bundle.otaRelease = manifest.otaRelease
-	bundle.path = filepath.Join(version, platform, runtime+".json")
+	bundle.path = filepath.Join(source, platform, runtime+".json")
 	return bundle
 }
 
@@ -365,11 +365,11 @@ func saveOTAAsset(input io.Reader, staging, expected string) {
 	}
 }
 
-func validOTAAssets(manifest otaManifest, version string, assets map[string]bool) bool {
+func validOTAAssets(manifest otaManifest, source string, assets map[string]bool) bool {
 	relay, err := url.Parse(manifest.RelayURL)
 	if err != nil || (relay.Scheme != "https" && relay.Scheme != "http") || relay.Hostname() == "" ||
 		relay.User != nil || relay.EscapedPath() != "/v1/mobile-ota/manifest" ||
-		relay.RawQuery != "relayVersion="+version || relay.Fragment != "" {
+		relay.RawQuery != "relayVersion="+source || relay.Fragment != "" {
 		return false
 	}
 	used := map[string]bool{}

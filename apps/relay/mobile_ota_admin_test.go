@@ -36,7 +36,11 @@ func TestMobileOTAAdminPublishesAndUnpublishesScriptFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	server, err := New(store, Options{DataDir: directory, Version: version})
+	root := filepath.Join(directory, "mobile-ota")
+	if err := os.MkdirAll(filepath.Join(root, version, platform), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(store, Options{DataDir: directory, Version: "0.3.84"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,10 +121,6 @@ func TestMobileOTAAdminPublishesAndUnpublishesScriptFormat(t *testing.T) {
 	}
 	legacyID, releaseID := uuid(), uuid()
 	legacy := manifest(legacyID, "", createdAt)
-	root := filepath.Join(directory, "mobile-ota")
-	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(activePath)), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := AtomicJSON(filepath.Join(root, activePath), legacy, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +189,10 @@ func TestMobileOTAAdminPublishesAndUnpublishesScriptFormat(t *testing.T) {
 	call(http.MethodPut, endpoint, admin, valid, 200)
 	call(http.MethodPut, endpoint, admin, pack(legacy, activePath, assetPath, asset), 409)
 	expectActive(releaseID)
+	if w := call(http.MethodGet, endpoint, admin, nil, 200); strings.Contains(w.Body.String(), legacyID) ||
+		!strings.Contains(w.Body.String(), `"sourceVersion":"`+version+`"`) {
+		t.Fatalf("unexpected OTA catalog: %s", w.Body.String())
+	}
 	if w := call(http.MethodGet, "/v1/mobile-ota/"+assetPath, "", nil, 200); !bytes.Equal(w.Body.Bytes(), asset) {
 		t.Fatal(w.Body.String())
 	}

@@ -94,7 +94,7 @@ npm run server:deploy -- publish-ota --archive "F:/packages/<热更新包>.tar.g
 npm run server:deploy -- publish-ota --archive "F:/packages/<热更新包>.tar.gz" --apply
 ```
 
-默认仅预检归档文件、计算 SHA-256 并核对当前 Relay 版本。传入 `--apply` 后，服务器对照摘要校验归档，验证清单签名与资源后发布。工具随后核对生效目录。下架通过管理员网页操作。签名流程见[手机热更新](mobile-ota.md)。
+默认预检归档文件、计算 SHA-256 并核对目标 Relay 的热更新来源。传入 `--apply` 后，服务器对照摘要校验归档，验证清单签名与资源后发布。工具随后核对生效目录。下架通过管理员网页操作。签名流程见[手机热更新](mobile-ota.md)。
 
 ## 故障与退出
 

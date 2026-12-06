@@ -66,7 +66,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
       'invalid-ota-package': '更新包格式不符。请选择发布脚本生成的热更新归档。',
       'invalid-ota-assets': '热更新资源的 SHA-256 校验失败。',
       'invalid-ota-signature': '签名校验失败，请重新生成热更新包。',
-      'ota-relay-version': '更新包和当前 Relay 版本不匹配，请用当前版本重新生成。',
+      'ota-relay-version': '更新包的签名地址与当前热更新来源不匹配，请针对这台服务器重新生成。',
       'ota-not-newer': '已有相同或更晚时间的更新。回滚时请重新签发旧内容。',
       'ota-too-large': '热更新包或解压后的内容超过服务器限制。',
       'ota-incomplete': '服务器未收到完整的热更新包，请重新上传。',
@@ -113,7 +113,7 @@ export type MobileOTARelease = {
 };
 const mobileOTAPath = '/v1/admin/mobile-ota';
 export const mobileOTAReleases = (signal: AbortSignal) =>
-  request<{ relayVersion: string; releases: MobileOTARelease[]; invalid: number }>(mobileOTAPath, 'GET', undefined, signal);
+  request<{ releases: MobileOTARelease[]; invalid: number }>(mobileOTAPath, 'GET', undefined, signal);
 export const publishMobileOTA = (file: File, signal: AbortSignal) =>
   request<{ release: MobileOTARelease }>(mobileOTAPath, 'PUT', file, signal);
 export const unpublishMobileOTA = (release: MobileOTARelease, signal: AbortSignal) => {

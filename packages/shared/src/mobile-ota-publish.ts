@@ -16,7 +16,7 @@ type OTARelease = {
   label?: string;
   relayUrl?: string;
 };
-type OTACatalog = { relayVersion: string; releases: OTARelease[] };
+type OTACatalog = { sourceVersion?: string; relayVersion: string; releases: OTARelease[] };
 
 export async function publishMobileOTAPackage(
   client: DeployClient,
@@ -27,7 +27,7 @@ export async function publishMobileOTAPackage(
   const name = basename(path);
   const match = archiveName.exec(name);
   if (!match) throw new DeployError("invalid-ota-package-name");
-  const [, relayVersion, platform, id] = match;
+  const [, sourceVersion, platform, id] = match;
   const file = await stat(path);
   if (!file.isFile() || file.size < 128 || file.size > maxArchiveBytes)
     throw new DeployError("invalid-ota-package-size");
@@ -45,8 +45,8 @@ export async function publishMobileOTAPackage(
 
   const catalog = await client.request<OTACatalog>(catalogPath);
   if (!Array.isArray(catalog.releases)) throw new DeployError("invalid-ota-catalog");
-  if (catalog.relayVersion !== relayVersion) throw new DeployError("ota-relay-version");
-  const plan = { url: client.url, name, relayVersion, platform, id, size: file.size, sha256 };
+  if ((catalog.sourceVersion ?? catalog.relayVersion) !== sourceVersion) throw new DeployError("ota-relay-version");
+  const plan = { url: client.url, name, sourceVersion, relayVersion: sourceVersion, platform, id, size: file.size, sha256 };
   if (!options.apply) return { result: "dry-run", ...plan };
 
   const params = new URLSearchParams({ name, sha256 });
@@ -73,7 +73,7 @@ export async function publishMobileOTAPackage(
     throw new DeployError("published-ota-package-mismatch");
   const active = await client.request<OTACatalog>(catalogPath);
   if (
-    active.relayVersion !== relayVersion ||
+    (active.sourceVersion ?? active.relayVersion) !== sourceVersion ||
     !active.releases?.some((item) => item.id === id && item.platform === platform && item.runtimeVersion === release.runtimeVersion)
   )
     throw new DeployError("ota-catalog-verification-failed");
