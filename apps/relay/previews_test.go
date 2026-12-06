@@ -22,12 +22,12 @@ func TestPreviewPolicyAllowsScopedResourcesBehindHTTPSProxy(t *testing.T) {
 			r.Header.Set("X-Forwarded-Proto", "https")
 			r.Header.Set("X-Forwarded-Host", "untrusted.example; script-src *")
 			local := previewAssetSources(r, token)
-			document := previewDocument("<html><head></head></html>", "test", nil, local)
+			document := previewDocument("<html><head></head></html>", "test", nil, local, false)
 			meta := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]*)">`).FindStringSubmatch(document)
 			if len(meta) != 2 {
 				t.Fatal("missing escaped document policy")
 			}
-			policies := []string{previewResponseCSP(local), html.UnescapeString(meta[1])}
+			policies := []string{previewResponseCSP(local, false), html.UnescapeString(meta[1])}
 			for i, policy := range policies {
 				directives := map[string][]string{}
 				for _, directive := range strings.Split(policy, ";") {
@@ -48,6 +48,9 @@ func TestPreviewPolicyAllowsScopedResourcesBehindHTTPSProxy(t *testing.T) {
 						}
 					}
 				}
+				if !slices.Equal(directives["frame-src"], strings.Fields(local)) {
+					t.Fatalf("policy %d must restrict frame sources to this private preview: %v", i, directives["frame-src"])
+				}
 				for _, source := range strings.Fields(policy) {
 					if strings.Contains(source, host) && !strings.HasSuffix(strings.TrimSuffix(source, ";"), "/v1/previews/"+token+"/") {
 						t.Fatalf("unscoped Relay source %q", source)
@@ -61,6 +64,15 @@ func TestPreviewPolicyAllowsScopedResourcesBehindHTTPSProxy(t *testing.T) {
 				t.Fatal("missing opaque response sandbox")
 			}
 		}
+	}
+}
+
+func TestSharedPreviewPolicyBlocksFrameSources(t *testing.T) {
+	r := httptest.NewRequest("GET", "https://relay.example/", nil)
+	local := previewAssetSources(r, strings.Repeat("a", 64))
+	if !strings.Contains(previewResponseCSP(local, true), "frame-src 'none';") ||
+		!strings.Contains(html.UnescapeString(previewDocument("<html><head></head></html>", "test", nil, local, true)), "frame-src 'none';") {
+		t.Fatal("public shares must block nested frames")
 	}
 }
 

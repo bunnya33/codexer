@@ -69,6 +69,7 @@
     const attributesByTag = new Map();
     for (const [element, tags, name] of [
       [window.HTMLImageElement, ['img'], 'src'],
+      [window.HTMLIFrameElement, ['iframe'], 'src'],
       [window.HTMLScriptElement, ['script'], 'src'],
       [window.HTMLLinkElement, ['link'], 'href'],
       [window.HTMLSourceElement, ['source'], 'src'],

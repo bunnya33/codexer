@@ -54,6 +54,8 @@ HTML 资源地址、CSS URL、Vite 模块导入和浏览器 fetch/XHR/WebSocket 
 
 Relay 会转发脚本通过 `img.src`、`link.href` 等常见 DOM 属性或 `setAttribute` 设置的同服务资源地址。页面自己的 `<base href>` 决定相对资源和 API 的解析目录。这项修复随服务器更新，重新打开预览后生效。
 
+会话内预览允许在 `iframe` 中加载同一个预览地址下的子页面。项目自己的详情页可以在弹层或侧栏里打开，子页面也受浏览器沙盒隔离。外站及其他会话的预览地址不在允许范围内。
+
 ## 开发验证
 
 `tests/previews.test.ts` 覆盖标记识别、文件引用登记、loopback 约束、路径改写、反馈字段和沙盒外壳。`tests/preview-runtime.test.ts` 执行真实生成的预览运行时，验证 Dashboard 交互、状态恢复、Tweak、元素选择及反馈草稿。`tests/previews-relay.test.ts` 使用真实 PC Agent、Relay 和本地 HTTP/WebSocket 服务验证资源、API、Cookie、连接隔离及会话撤销。

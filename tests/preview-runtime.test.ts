@@ -131,6 +131,13 @@ it('loads runtime assets and resolves API requests against the upstream document
     const link = document.createElement('link');
     link.setAttribute('HREF', 'http://localhost:5173/assets/theme.css');
     expect(link.href).toBe(relay + prefix + 'assets/theme.css');
+    const frame = document.createElement('iframe');
+    frame.src = '/details/overview.html?mode=full#item';
+    expect(frame.src).toBe(relay + prefix + 'details/overview.html?mode=full#item');
+    frame.setAttribute('src', 'http://localhost:5173/details/compact.html');
+    expect(frame.src).toBe(relay + prefix + 'details/compact.html');
+    frame.src = 'details.html';
+    expect(frame.src).toBe(relay + prefix + 'app/details.html');
     img.src = 'relative.png';
     expect(img.getAttribute('src')).toBe('relative.png');
     expect(img.src).toBe(relay + prefix + 'app/relative.png');
