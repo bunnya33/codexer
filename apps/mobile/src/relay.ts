@@ -406,7 +406,7 @@ export class RelayClient {
       const query = focus === undefined ? 'syncThreads=30' : 'summaryOnly=1' + (focus ? '&focusThreadId=' + encodeURIComponent(focus) : '');
       const response = await this.api<{ snapshot: unknown; online: boolean }>(`/v1/devices/${encodeURIComponent(deviceId)}/snapshot?${query}`);
       const current = () => generation === this.generation && version === this.deviceVersions.get(deviceId) && !this.removedDevices.has(deviceId)
-        && (focus === undefined || !this.subscribed.has(deviceId) && focus === this.focusFor(deviceId));
+        && focus === this.focusFor(deviceId);
       if (!current()) return;
       const snapshot = await readSnapshot(response.snapshot, current);
       if (!current() || snapshot?.deviceId !== deviceId) return;
