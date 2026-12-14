@@ -156,6 +156,9 @@ const itemSchema = z.object({
 export type RemoteItem = z.infer<typeof itemSchema>;
 
 export const threadSchema = z.object({
+  summaryOnly: z.literal(true).optional(),
+  pendingRequestCount: z.number().int().min(0).max(40).optional(),
+  lastTurn: z.object({ id: idSchema, status: z.string().max(80), completedAtMs: seqSchema.optional() }).optional(),
   id: idSchema,
   title: z.string().max(1000),
   cwd: z.string().max(4096).nullable(),
@@ -315,7 +318,7 @@ export const deviceMessageSchema = z.discriminatedUnion("type", [
 ]);
 export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("client.authenticate"), ticket: z.string().min(20).max(200) }),
-  z.object({ type: z.literal("client.subscribe"), deviceId: idSchema, epoch: idSchema.optional(), lastSeq: seqSchema.optional() }),
+  z.object({ type: z.literal("client.subscribe"), deviceId: idSchema, epoch: idSchema.optional(), lastSeq: seqSchema.optional(), focusThreadId: idSchema.nullable().optional() }),
   z.object({ type: z.literal("client.command"), command: commandSchema }),
 ]);
 

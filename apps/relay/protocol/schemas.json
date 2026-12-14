@@ -1781,6 +1781,38 @@
                 "additionalProperties": {
                   "type": "object",
                   "properties": {
+                    "summaryOnly": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "pendingRequestCount": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 40
+                    },
+                    "lastTurn": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 160
+                        },
+                        "status": {
+                          "type": "string",
+                          "maxLength": 80
+                        },
+                        "completedAtMs": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "status"
+                      ]
+                    },
                     "id": {
                       "type": "string",
                       "minLength": 1,
@@ -3053,6 +3085,38 @@
                       "thread": {
                         "type": "object",
                         "properties": {
+                          "summaryOnly": {
+                            "type": "boolean",
+                            "const": true
+                          },
+                          "pendingRequestCount": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 40
+                          },
+                          "lastTurn": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 160
+                              },
+                              "status": {
+                                "type": "string",
+                                "maxLength": 80
+                              },
+                              "completedAtMs": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "status"
+                            ]
+                          },
                           "id": {
                             "type": "string",
                             "minLength": 1,
@@ -5641,6 +5705,18 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "focusThreadId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [

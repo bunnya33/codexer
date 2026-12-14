@@ -181,9 +181,11 @@ func (s *Server) routes() {
 			d["online"] = s.agent(str(d["id"])) != nil
 			if head := s.Store.One("SELECT payload FROM snapshots WHERE device_id=$1", d["id"]); head != nil {
 				d["agentVersion"] = obj(head["payload"])["agentVersion"]
+				d["snapshotChunks"] = true
+				d["focusedSync"] = true
 			}
 		}
-		result := M{"devices": devices}
+		result := M{"devices": devices, "focusedSync": true}
 		if query := r.URL.Query(); query.Has("modelPricingRevision") {
 			w.Header().Set("Cache-Control", "no-store")
 			if pricing := s.Store.modelPricing(query.Get("modelPricingRevision")); pricing != nil {
@@ -232,7 +234,13 @@ func (s *Server) routes() {
 			if name == "catalog" {
 				return M{"catalog": result}
 			}
-			if r.URL.Query().Get("syncThreads") != "30" {
+			if query := r.URL.Query(); query.Get("summaryOnly") == "1" {
+				focus := query.Get("focusThreadId")
+				if focus != "" && !validID(focus) {
+					fail(400, "invalid-request")
+				}
+				result = focusedSnapshot(result, focus)
+			} else if query.Get("syncThreads") != "30" {
 				result = legacySnapshot(result, "")
 			}
 			return M{"snapshot": result, "online": s.agent(r.PathValue("deviceId")) != nil}

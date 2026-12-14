@@ -54,6 +54,8 @@ func (s *Server) removeDeviceRoutes() {
 			}
 			for client := range s.clients {
 				delete(client.devices, id)
+				delete(client.focusByDevice, id)
+				delete(client.projectedDevices, id)
 			}
 			s.mu.Unlock()
 			s.uploads.removeDevice(id)

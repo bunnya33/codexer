@@ -1,5 +1,6 @@
 import { clearCredentials as clearSavedCredentials, randomId, readCredentials, saveCredentials } from './runtime';
 import { previewClientId } from './preview-client';
+import { readSnapshot, SyncInbox } from './sync-inbox';
 import { clearOtaUpdateSource } from './ota-update-source';
 import { catalogSchema, eventSchema, historyPageSchema, imageRefSchema, MAX_IMAGE_BYTES, queuedMessageDetailsSchema, reduceEvent, snapshotSchema } from '../../../packages/protocol/src/index';
 import type { CommandResult, DeviceCatalog, DeviceSnapshot, HistoryTurn, ImageRef, RemoteCommand } from '../../../packages/protocol/src/index';
@@ -24,7 +25,7 @@ import {agentResourcesSchema, type AgentResources} from '../../../packages/proto
 import { versionedModelPricingSchema, type VersionedModelPricing } from '../../../packages/shared/src/model-pricing';
 export type PreviewShare = { id: string; url: string; enabled: boolean; kind: 'html' | 'server' | 'audio'; expiresAt:number; durationMinutes:number };
 
-export type Device = { id: string; name: string; platform: string; online: boolean; agentVersion?: string; owner_user_id?: string | null; last_seen_at?: number | string | null };
+export type Device = { id: string; name: string; platform: string; online: boolean; agentVersion?: string; snapshotChunks?: boolean; focusedSync?: boolean; owner_user_id?: string | null; last_seen_at?: number | string | null };
 export type HistoryState = { turns: HistoryTurn[]; nextCursor: string | null; loading: boolean; error?: string };
 export type RelayView = {
   phase: 'locked' | 'connecting' | 'connected' | 'reconnecting';
@@ -71,6 +72,8 @@ export class RelayClient {
   private listeners = new Set<() => void>();
   private token = '';
   private socket: WebSocket | null = null;
+  private inbox?: SyncInbox;
+  private notifyTimer?: ReturnType<typeof setTimeout>;
   private generation = 0;
   private connectionRevision = 0;
   private socketAttempt = 0;
@@ -82,13 +85,18 @@ export class RelayClient {
   private noticeTimer?: ReturnType<typeof setTimeout>;
   private foreground = true;
   private initialization?: { generation: number; revision: number };
-  private historyLoading = new Map<string, number>();
+  private historyLoading = new Map<string, AbortController>();
   private catalogLoading = new Map<string, number>();
   private catalogReloads = new Set<string>();
   private watched = new Map<string, number>();
   private activeThread?: { deviceId: string; threadId: string };
+  private readyFocus = new Map<string, string | null>();
   private subscribed = new Set<string>();
   private resyncing = new Set<string>();
+  private syncProgress = new Map<string, {
+    at: number; epoch?: string; lastSeq?: number; focusThreadId?: string | null;
+    target?: { epoch: string; lastSeq: number };
+  }>();
   private presenceVersions = new Map<string, number>();
   private notificationVersions = new Map<string, number>();
   private deviceVersions = new Map<string, number>();
@@ -101,7 +109,12 @@ export class RelayClient {
 
   getSnapshot = () => this.view;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
-  private set(patch: Partial<RelayView>) {
+  private notify = () => {
+    clearTimeout(this.notifyTimer);
+    this.notifyTimer = undefined;
+    for (const listener of this.listeners) listener();
+  };
+  private set(patch: Partial<RelayView>, coalesce = false) {
     this.view = { ...this.view, ...patch };
     if (patch.notice !== undefined) {
       clearTimeout(this.noticeTimer);
@@ -109,16 +122,23 @@ export class RelayClient {
         ? setTimeout(() => this.clearNotice(), NOTICE_DURATION_MS)
         : undefined;
     }
-    for (const listener of this.listeners) listener();
+    // Apply every sequence number immediately, but render bursts of deltas once.
+    if (coalesce) this.notifyTimer ??= setTimeout(this.notify, 16);
+    else this.notify();
   }
   private notice(message: string) { this.set({ notice: message }); }
   private forgetDevice(id: string) {
     this.deviceVersions.set(id, (this.deviceVersions.get(id) ?? 0) + 1);
     this.removedDevices.add(id);
     this.devicesRequest++;
-    this.subscribed.delete(id); this.resyncing.delete(id);
+    this.subscribed.delete(id); this.resyncing.delete(id); this.syncProgress.delete(id);
+    this.readyFocus.delete(id);
+    if (this.activeThread?.deviceId === id) this.activeThread = undefined;
     this.catalogLoading.delete(id); this.catalogReloads.delete(id);
-    for (const key of this.historyLoading.keys()) if (key.startsWith(id + ':')) this.historyLoading.delete(key);
+    for (const [key, request] of this.historyLoading) if (key.startsWith(id + ':')) {
+      request.abort();
+      this.historyLoading.delete(key);
+    }
     for (const key of this.watched.keys()) if (key.startsWith(id + ':')) this.watched.delete(key);
     for (const key of this.notificationVersions.keys()) if (key.startsWith(id + ':')) this.notificationVersions.set(key, (this.notificationVersions.get(key) ?? 0) + 1);
     const withoutDevice = <T,>(values: Record<string, T>, threads = false) => Object.fromEntries(Object.entries(values).filter(([key]) => threads ? !key.startsWith(id + ':') : key !== id));
@@ -229,9 +249,11 @@ export class RelayClient {
     if (this.socketHealthTimer) clearInterval(this.socketHealthTimer);
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     const oldSocket = this.socket;
+    this.inbox?.close();
+    this.inbox = undefined;
     this.socket = null;
     oldSocket?.close();
-    this.subscribed.clear(); this.resyncing.clear();
+    this.subscribed.clear(); this.resyncing.clear(); this.syncProgress.clear();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (!active) { void this.touchLogin().catch(() => undefined); return; }
     this.set({phase: 'reconnecting', syncing: {}});
@@ -287,10 +309,14 @@ export class RelayClient {
     if (this.socketTimeout) clearTimeout(this.socketTimeout);
     if (this.socketProbeTimeout) clearTimeout(this.socketProbeTimeout);
     if (this.socketHealthTimer) clearInterval(this.socketHealthTimer);
+    this.inbox?.close();
+    this.inbox = undefined;
     this.socket?.close();
     this.socket = null;
-    this.historyLoading.clear(); this.catalogLoading.clear(); this.catalogReloads.clear(); this.watched.clear(); this.subscribed.clear(); this.resyncing.clear(); this.presenceVersions.clear();
+    for (const request of this.historyLoading.values()) request.abort();
+    this.historyLoading.clear(); this.catalogLoading.clear(); this.catalogReloads.clear(); this.watched.clear(); this.subscribed.clear(); this.resyncing.clear(); this.syncProgress.clear(); this.presenceVersions.clear();
     this.activeThread = undefined;
+    this.readyFocus.clear();
     this.notificationVersions.clear();
     this.deviceVersions.clear(); this.removedDevices.clear(); this.devicesRequest++;
     this.weixinVersion++;
@@ -331,21 +357,23 @@ export class RelayClient {
     const request = ++this.devicesRequest;
     const presenceVersions = new Map(this.presenceVersions);
     const revision = this.view.modelPricing?.revision ?? '';
-    const response = await this.api<{ devices: Device[]; modelPricing?: unknown }>(`/v1/devices?modelPricingRevision=${revision}`);
+    const response = await this.api<{ devices: Device[]; modelPricing?: unknown; focusedSync?: boolean }>(`/v1/devices?modelPricingRevision=${revision}`);
     if (generation !== this.generation || request !== this.devicesRequest) return;
     const devices = response.devices.filter(device => typeof device.id === 'string' && typeof device.name === 'string').map(device => {
       const current = this.view.devices.find(value => value.id === device.id);
-      return current && presenceVersions.get(device.id) !== this.presenceVersions.get(device.id) ? { ...device, online: current.online } : device;
+      const value = response.focusedSync === true ? { ...device, focusedSync: true } : device;
+      return current && presenceVersions.get(device.id) !== this.presenceVersions.get(device.id) ? { ...value, online: current.online } : value;
     });
     for (const old of this.view.devices) if (!devices.some(device => device.id === old.id)) this.forgetDevice(old.id);
     for (const device of devices) this.removedDevices.delete(device.id);
     const pricing = versionedModelPricingSchema.safeParse(response.modelPricing);
     this.set({ devices, devicesReady: true, ...(pricing.success ? { modelPricing: pricing.data } : {}) });
     for (const device of devices) {
-      if (!this.view.catalogs[device.id]) void this.loadCatalog(device.id);
-      if (!this.view.snapshots[device.id]) void this.loadSnapshot(device.id);
-      if (this.view.snapshots[device.id] && this.socket?.readyState === WebSocket.OPEN && this.view.phase === 'connected' && !this.subscribed.has(device.id)) this.subscribeDevice(device.id);
+      if (!this.view.catalogs[device.id] && !this.catalogLoading.has(device.id)) void this.loadCatalog(device.id);
+      if (!this.subscribed.has(device.id) && !this.view.snapshots[device.id] && !(device.snapshotChunks && device.online))
+        void this.loadSnapshot(device.id);
     }
+    this.subscribeAvailable();
   }
 
   async loadCatalog(deviceId: string): Promise<void> {
@@ -374,22 +402,87 @@ export class RelayClient {
     const version = this.deviceVersions.get(deviceId);
     const presenceVersion = this.presenceVersions.get(deviceId);
     try {
-      const response = await this.api<{ snapshot: unknown; online: boolean }>(`/v1/devices/${encodeURIComponent(deviceId)}/snapshot?syncThreads=30`);
-      if (generation !== this.generation || version !== this.deviceVersions.get(deviceId) || this.removedDevices.has(deviceId)) return;
-      const snapshot = snapshotSchema.parse(response.snapshot);
-      if (snapshot.deviceId !== deviceId) return;
+      const focus = this.focusFor(deviceId);
+      const query = focus === undefined ? 'syncThreads=30' : 'summaryOnly=1' + (focus ? '&focusThreadId=' + encodeURIComponent(focus) : '');
+      const response = await this.api<{ snapshot: unknown; online: boolean }>(`/v1/devices/${encodeURIComponent(deviceId)}/snapshot?${query}`);
+      const current = () => generation === this.generation && version === this.deviceVersions.get(deviceId) && !this.removedDevices.has(deviceId)
+        && (focus === undefined || !this.subscribed.has(deviceId) && focus === this.focusFor(deviceId));
+      if (!current()) return;
+      const snapshot = await readSnapshot(response.snapshot, current);
+      if (!current() || snapshot?.deviceId !== deviceId) return;
       this.acceptSnapshot(snapshot);
-      if (!this.subscribed.has(deviceId)) this.subscribeDevice(deviceId);
+      if (!this.subscribed.has(deviceId)) this.subscribeAvailable();
       if (this.view.phase !== 'connected' && presenceVersion === this.presenceVersions.get(deviceId)) this.set({ devices: this.view.devices.map(device => device.id === deviceId ? { ...device, online: response.online } : device) });
     } catch { /* The agent may not have published its first snapshot yet. */ }
   }
 
+  private focusFor(deviceId: string): string | null | undefined {
+    if (!this.view.devices.find(d => d.id === deviceId)?.focusedSync) return undefined;
+    return this.activeThread?.deviceId === deviceId ? this.activeThread.threadId : null;
+  }
+
+  setActiveThread(deviceId: string, threadId: string): void {
+    const previous = this.activeThread;
+    if (previous?.deviceId === deviceId && previous.threadId === threadId) return;
+    this.activeThread = deviceId && threadId ? { deviceId, threadId } : undefined;
+    if (previous) {
+      const key = historyKey(previous.deviceId, previous.threadId);
+      const request = this.historyLoading.get(key);
+      if (request) {
+        request.abort();
+        this.historyLoading.delete(key);
+        const history = this.view.histories[key];
+        if (history) this.set({ histories: { ...this.view.histories, [key]: { ...history, loading: false } } });
+      }
+    }
+    this.subscribeAvailable();
+    // An offline device can still have a cached preview but no usable socket.
+    if (deviceId && threadId && this.focusFor(deviceId) && !this.subscribed.has(deviceId) &&
+        !this.view.devices.find(d => d.id === deviceId)?.online) void this.loadSnapshot(deviceId);
+  }
+
+  private noteSyncProgress(deviceId: string, start = false): void {
+    const previous = start ? undefined : this.syncProgress.get(deviceId);
+    if (!start && !previous) return;
+    const snapshot = this.view.snapshots[deviceId];
+    this.syncProgress.set(deviceId, { at: Date.now(), epoch: snapshot?.epoch, lastSeq: snapshot?.lastSeq,
+      target: previous?.target, focusThreadId: start ? this.focusFor(deviceId) : previous?.focusThreadId });
+  }
+
+  private subscribeAvailable(): void {
+    if (this.view.phase !== 'connected' || this.socket?.readyState !== WebSocket.OPEN) return;
+    const active = this.activeThread?.deviceId;
+    const pending = this.view.devices.filter(d => {
+      if (!this.subscribed.has(d.id)) return this.view.snapshots[d.id] || d.snapshotChunks && d.online;
+      return d.focusedSync && !this.syncProgress.has(d.id) && this.readyFocus.get(d.id) !== this.focusFor(d.id);
+    });
+    if (active) pending.sort((a, b) => Number(b.id === active) - Number(a.id === active));
+    // Older chunk-capable relays can queue several multi-MiB snapshots.
+    // Focused subscriptions only include one body across all devices.
+    const waiting: Record<string, boolean> = {};
+    for (const device of pending) {
+      if (device.snapshotChunks && !device.focusedSync && this.syncProgress.size) {
+        if (!this.view.syncing[device.id]) waiting[device.id] = true;
+      } else this.subscribeDevice(device.id);
+    }
+    if (Object.keys(waiting).length) this.set({ syncing: { ...this.view.syncing, ...waiting } });
+  }
+
   private subscribeDevice(deviceId: string, resume = true, quiet = false): void {
     if (this.removedDevices.has(deviceId) || this.view.phase !== 'connected' || this.socket?.readyState !== WebSocket.OPEN) return;
-    const snapshot = resume ? this.view.snapshots[deviceId] : undefined;
-    this.socket?.send(JSON.stringify({ type: 'client.subscribe', deviceId, ...(snapshot ? { epoch: snapshot.epoch, lastSeq: snapshot.lastSeq } : {}) }));
+    const focusThreadId = this.focusFor(deviceId);
+    // A cursor is valid only for the projection that was acknowledged. A
+    // switch must fetch the newly visible body even when no event was emitted.
+    const sameFocus = focusThreadId === this.readyFocus.get(deviceId);
+    const snapshot = resume && sameFocus ? this.view.snapshots[deviceId] : undefined;
+    if (!sameFocus) this.readyFocus.delete(deviceId);
+    this.socket.send(JSON.stringify({ type: 'client.subscribe', deviceId, focusThreadId,
+      ...(snapshot ? { epoch: snapshot.epoch, lastSeq: snapshot.lastSeq } : {}) }));
     this.subscribed.add(deviceId);
-    if (!quiet) this.set({ syncing: { ...this.view.syncing, [deviceId]: true } });
+    if (!quiet) {
+      this.noteSyncProgress(deviceId, true);
+      this.set({ syncing: { ...this.view.syncing, [deviceId]: true } });
+    }
   }
 
   private acceptSnapshot(snapshot: DeviceSnapshot): void {
@@ -402,7 +495,7 @@ export class RelayClient {
   private retainActivity(snapshot: DeviceSnapshot, threadId?: string): RelayView['histories'] {
     const histories = {...this.view.histories};
     for (const thread of Object.values(snapshot.threads)) {
-      if (threadId && thread.id !== threadId) continue;
+      if (thread.summaryOnly || threadId && thread.id !== threadId) continue;
       const key = historyKey(snapshot.deviceId, thread.id), prior = histories[key];
       if (!prior) continue;
       histories[key] = {...prior, turns: mergeTurnHistory(prior?.turns ?? [], thread.turns, 'latest', thread.activeTurnId), nextCursor: prior?.nextCursor ?? null, loading: prior?.loading ?? false};
@@ -430,7 +523,7 @@ export class RelayClient {
     try {
       const { ticket } = await this.api<{ ticket: string }>('/v1/ws/tickets', undefined, 'POST');
       if (!currentAttempt()) return;
-      const ws = new WebSocket(`${this.view.url.replace(/^http/, 'ws')}/v1/ws/client?syncThreads=30`);
+      const ws = new WebSocket(`${this.view.url.replace(/^http/, 'ws')}/v1/ws/client?syncThreads=30&syncChunks=1`);
       this.socket = ws;
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       const currentSocket = () => currentAttempt() && this.socket === ws;
@@ -439,11 +532,13 @@ export class RelayClient {
       const recover = (notice: string) => {
         if (!currentSocket()) return;
         // Detach first: close/error callbacks can be delayed or never arrive through a proxy.
+        this.inbox?.close();
+        this.inbox = undefined;
         this.socket = null;
         if (this.socketTimeout) clearTimeout(this.socketTimeout);
         if (this.socketProbeTimeout) clearTimeout(this.socketProbeTimeout);
         if (this.socketHealthTimer) clearInterval(this.socketHealthTimer);
-        this.subscribed.clear(); this.resyncing.clear();
+        this.subscribed.clear(); this.resyncing.clear(); this.syncProgress.clear();
         this.set({ phase: 'reconnecting', notice });
         retry(3000);
         ws.close();
@@ -452,19 +547,41 @@ export class RelayClient {
         recover('实时连接超时，正在重试；请检查 VPN 或代理设置');
       }, SOCKET_AUTH_TIMEOUT_MS);
       this.socketHealthTimer = setInterval(() => {
-        if (!currentSocket() || !this.foreground || this.view.phase !== 'connected' || probeDevice || Date.now() - lastMessageAt < SOCKET_IDLE_PROBE_MS) return;
-        const device = this.view.devices.find(value => this.subscribed.has(value.id) && this.view.snapshots[value.id] && !this.view.syncing[value.id]);
-        if (!device && Date.now() - lastMessageAt >= SOCKET_SYNC_IDLE_TIMEOUT_MS && Object.values(this.view.syncing).some(Boolean)) {
-          recover('会话同步无响应，正在恢复连接');
-          return;
+        if (!currentSocket() || this.view.phase !== 'connected') return;
+        const now = Date.now();
+        // Only an advancing cursor or a verified snapshot chunk counts as progress
+        // for this device. Catalog traffic can keep the socket busy indefinitely.
+        for (const [id, progress] of this.syncProgress) {
+          const current = this.view.snapshots[id];
+          // Once the announced cursor is reached, later live events cannot
+          // substitute for the missing sync.ready acknowledgement.
+          const reached = progress.target && progress.epoch === progress.target.epoch &&
+            progress.lastSeq !== undefined && progress.lastSeq >= progress.target.lastSeq;
+          if (!reached && (current?.epoch !== progress.epoch || current?.lastSeq !== progress.lastSeq)) {
+            this.noteSyncProgress(id);
+            continue;
+          }
+          const stalled = now - progress.at;
+          if (stalled < SOCKET_IDLE_PROBE_MS) continue;
+          if (this.resyncing.has(id) || stalled >= SOCKET_SYNC_IDLE_TIMEOUT_MS) {
+            recover('会话同步无响应，正在恢复连接');
+            return;
+          }
+          // On a completely silent socket keep the existing idle deadline.
+          if (lastMessageAt > progress.at) {
+            try { this.reconcile(id); }
+            catch { recover('会话同步失败，正在恢复连接'); return; }
+          }
         }
+        if (this.syncProgress.size || probeDevice || now - lastMessageAt < SOCKET_IDLE_PROBE_MS) return;
+        const device = this.view.devices.find(value => this.subscribed.has(value.id) && this.view.snapshots[value.id] && !this.view.syncing[value.id]);
         if (!device) return;
         // Browser/RN sockets expose no ping/pong. Resume the existing subscription
         // to request a bounded replay and an application-level acknowledgement.
         probeDevice = device.id;
         this.socketProbeTimeout = setTimeout(() => {
           probeDevice = undefined;
-          if (this.foreground) recover('实时连接无响应，正在恢复同步');
+          if (this.subscribed.has(device.id)) recover('实时连接无响应，正在恢复同步');
         }, SOCKET_AUTH_TIMEOUT_MS);
         try { this.subscribeDevice(device.id, true, true); }
         catch { recover('实时连接失败，正在恢复同步'); }
@@ -474,25 +591,26 @@ export class RelayClient {
         try { ws.send(JSON.stringify({ type: 'client.authenticate', ticket })); }
         catch { recover('实时连接失败，正在重试'); }
       };
-      ws.onmessage = event => {
-        if (!currentSocket()) return;
-        try {
-          const message = JSON.parse(String(event.data)) as Record<string, unknown>;
+      const inbox = this.inbox = new SyncInbox({
+        failed: () => recover('同步数据接收失败，正在重新连接'),
+        progress: deviceId => { lastMessageAt = Date.now(); this.noteSyncProgress(deviceId); },
+        snapshot: snapshot => { lastMessageAt = Date.now(); this.acceptSnapshot(snapshot); },
+        message: message => {
           lastMessageAt = Date.now();
           if (message.type === 'client.authenticated') {
             if (this.socketTimeout) clearTimeout(this.socketTimeout);
           }
           this.handle(message, probeDevice);
-          if (probeDevice && message.type === 'sync.ready' && message.deviceId === probeDevice && !this.view.syncing[probeDevice]) {
+          if (probeDevice && (!this.subscribed.has(probeDevice) ||
+              message.deviceId === probeDevice && (message.type === 'sync.begin' || message.type === 'sync.ready'))) {
+            // A matching response hands a slow replay to the per-device watchdog.
             if (this.socketProbeTimeout) clearTimeout(this.socketProbeTimeout);
             probeDevice = undefined;
-          } else if (probeDevice) {
-            // A replay can take longer than the initial response deadline.
-            // Received frames prove progress; allow it to finish before retrying.
-            if (this.socketProbeTimeout) clearTimeout(this.socketProbeTimeout);
-            this.socketProbeTimeout = setTimeout(() => recover('实时连接无响应，正在恢复同步'), SOCKET_SYNC_IDLE_TIMEOUT_MS);
           }
-        } catch { this.notice('收到无法解析的服务器消息'); }
+        },
+      });
+      ws.onmessage = event => {
+        if (currentSocket()) inbox.push(String(event.data));
       };
       ws.onerror = () => recover('实时连接失败，正在重试；请检查 VPN 或代理设置');
       ws.onclose = event => {
@@ -510,13 +628,19 @@ export class RelayClient {
   private handle(message: Record<string, unknown>, probeDevice?: string): void {
     const deviceId = typeof message.deviceId === 'string' ? message.deviceId : '';
     if (message.type === 'client.authenticated') {
+      const reconnecting = this.view.phase === 'reconnecting';
       this.set({ phase: 'connected', notice: '' });
       if (this.view.role === 'user') void this.weixinStatus().catch(() => undefined);
-      for (const device of this.view.devices) { if (this.view.snapshots[device.id] && !this.subscribed.has(device.id)) this.subscribeDevice(device.id); void this.loadCatalog(device.id); }
-      if (this.activeThread) void this.loadHistory(this.activeThread.deviceId, this.activeThread.threadId);
+      this.subscribeAvailable();
+      for (const device of this.view.devices) {
+        if ((reconnecting || !this.view.catalogs[device.id]) && !this.catalogLoading.has(device.id)) void this.loadCatalog(device.id);
+      }
+      if (reconnecting && this.activeThread && this.view.histories[historyKey(this.activeThread.deviceId, this.activeThread.threadId)])
+        void this.loadHistory(this.activeThread.deviceId, this.activeThread.threadId);
       for (const [id, pending] of this.pending) void this.api<{ result: CommandResult | null }>(`/v1/devices/${encodeURIComponent(pending.deviceId)}/commands/${encodeURIComponent(id)}`).then(response => { if (response.result) this.finishCommand(response.result); }).catch(() => undefined);
     } else if (message.type === 'device.removed' && deviceId) {
       this.forgetDevice(deviceId);
+      this.subscribeAvailable();
       void this.refreshDevices().catch(() => undefined);
     } else if (message.type === 'devices.changed') {
       void this.refreshDevices().catch(() => undefined);
@@ -532,13 +656,24 @@ export class RelayClient {
       this.set({ threadNotifications: { ...this.view.threadNotifications, [key]: parsed.data } });
     } else if (message.type === 'catalog.updated' && deviceId) void this.loadCatalog(deviceId);
     else if (message.type === 'sync.begin' && deviceId) {
+      if (this.syncProgress.has(deviceId) && 'focusThreadId' in message && message.focusThreadId !== this.syncProgress.get(deviceId)?.focusThreadId) return;
+      if (!this.syncProgress.has(deviceId) && this.subscribed.has(deviceId)) this.noteSyncProgress(deviceId, true);
+      const progress = this.syncProgress.get(deviceId);
+      if (progress && !progress.target && typeof message.epoch === 'string' && typeof message.lastSeq === 'number')
+        progress.target = { epoch: message.epoch, lastSeq: message.lastSeq };
       if (deviceId !== probeDevice || message.mode !== 'replay') this.set({ syncing: { ...this.view.syncing, [deviceId]: true } });
     }
     else if (message.type === 'sync.ready' && deviceId) {
+      const progress = this.syncProgress.get(deviceId);
+      if (progress && 'focusThreadId' in message && message.focusThreadId !== progress.focusThreadId) return;
       const current = this.view.snapshots[deviceId];
       if (!current || current.epoch !== message.epoch || typeof message.lastSeq !== 'number' || current.lastSeq < message.lastSeq) { this.reconcile(deviceId); return; }
       this.resyncing.delete(deviceId);
-      this.set({ syncing: { ...this.view.syncing, [deviceId]: false } });
+      this.syncProgress.delete(deviceId);
+      if (progress?.focusThreadId !== undefined) this.readyFocus.set(deviceId, progress.focusThreadId);
+      const switched = this.readyFocus.get(deviceId) !== this.focusFor(deviceId);
+      if (!switched) this.set({ syncing: { ...this.view.syncing, [deviceId]: false } });
+      this.subscribeAvailable();
     } else if (message.type === 'device.presence' && deviceId) {
       this.presenceVersions.set(deviceId, (this.presenceVersions.get(deviceId) ?? 0) + 1);
       if (this.view.devices.some(device => device.id === deviceId && device.online !== (message.online === true))) this.set({ devices: this.view.devices.map(device => device.id === deviceId ? { ...device, online: message.online === true } : device) });
@@ -556,8 +691,10 @@ export class RelayClient {
       if (!previous) { this.reconcile(event.deviceId); return; }
       try {
         const snapshot = reduceEvent(previous, event);
-        this.set({ snapshots: { ...this.view.snapshots, [event.deviceId]: snapshot }, ...(event.change.type === 'thread.updated' ? {histories: this.retainActivity(snapshot, event.change.thread.id)} : {}) });
-        if (event.change.type === 'thread.updated' && previous.threads[event.change.thread.id]?.status === 'active' && event.change.thread.status === 'idle') void this.loadHistory(event.deviceId, event.change.thread.id);
+        const updated = event.change.type === 'thread.updated' && !event.change.thread.summaryOnly ? event.change.thread : undefined;
+        this.set({ snapshots: { ...this.view.snapshots, [event.deviceId]: snapshot }, ...(updated ? { histories: this.retainActivity(snapshot, updated.id) } : {}) }, true);
+        if (updated && previous.threads[updated.id]?.status === 'active' && updated.status === 'idle' &&
+            (this.focusFor(event.deviceId) === undefined || this.focusFor(event.deviceId) === updated.id)) void this.loadHistory(event.deviceId, updated.id);
       } catch { this.reconcile(event.deviceId); }
     } else if (message.type === 'command.result') {
       const result = message.result as CommandResult;
@@ -574,18 +711,22 @@ export class RelayClient {
 
   async loadHistory(deviceId: string, threadId: string, earlier = false): Promise<void> {
     if (this.view.phase === 'locked' || this.removedDevices.has(deviceId)) return;
+    const focus = this.focusFor(deviceId);
+    if (focus !== undefined && focus !== threadId) return;
     const key = historyKey(deviceId, threadId);
     if (this.historyLoading.has(key) || earlier && !this.view.histories[key]?.nextCursor) return;
     const generation = this.generation;
     const version = this.deviceVersions.get(deviceId) ?? 0;
-    this.historyLoading.set(key, version);
+    const request = new AbortController();
+    this.historyLoading.set(key, request);
     const prior = this.view.histories[key];
     let continueItems = false;
     this.set({ histories: { ...this.view.histories, [key]: { turns: prior?.turns ?? [], nextCursor: prior?.nextCursor ?? null, loading: true } } });
     try {
       const cursor = earlier && prior?.nextCursor ? `?cursor=${encodeURIComponent(prior.nextCursor)}` : '';
-      const page = historyPageSchema.parse(await this.api<unknown>(`/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/turns${cursor}`));
-      if (generation !== this.generation || version !== (this.deviceVersions.get(deviceId) ?? 0) || this.removedDevices.has(deviceId)) return;
+      const raw = await this.api<unknown>(`/v1/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(threadId)}/turns${cursor}`, undefined, 'GET', false, request.signal);
+      if (this.historyLoading.get(key) !== request) return;
+      const page = historyPageSchema.parse(raw);
       if (page.threadId !== threadId) throw new Error('history-thread-mismatch');
       const incoming = [...page.turns].reverse();
       const current = this.view.histories[key];
@@ -595,17 +736,18 @@ export class RelayClient {
       continueItems = !!page.nextCursor?.startsWith('codexer-items-v1:') && page.nextCursor !== (earlier ? prior?.nextCursor : null);
       this.set({ histories: { ...this.view.histories, [key]: { turns, nextCursor: continueItems || earlier || old.length <= incoming.length ? page.nextCursor : current?.nextCursor ?? page.nextCursor, loading: false } } });
     } catch (error) {
-      if (generation !== this.generation || version !== (this.deviceVersions.get(deviceId) ?? 0) || this.removedDevices.has(deviceId)) return;
+      if (this.historyLoading.get(key) !== request) return;
       const current = this.view.histories[key];
       this.set({ histories: { ...this.view.histories, [key]: { turns: current?.turns ?? [], nextCursor: current?.nextCursor ?? null, loading: false, error: error instanceof Error ? error.message : '历史读取失败' } } });
-    } finally { if (generation === this.generation && this.historyLoading.get(key) === version) this.historyLoading.delete(key); }
+    } finally { if (this.historyLoading.get(key) === request) this.historyLoading.delete(key); }
     // Finish a split turn from its durable history before paging older turns.
     // Each request remains bounded; a failure leaves the existing records visible.
     if (continueItems && generation === this.generation && version === (this.deviceVersions.get(deviceId) ?? 0)) await this.loadHistory(deviceId, threadId, true);
   }
 
   watchThread(deviceId: string, threadId: string, force = false): void {
-    this.activeThread = { deviceId, threadId };
+    if (this.focusFor(deviceId) === undefined) this.activeThread = { deviceId, threadId };
+    else if (this.focusFor(deviceId) !== threadId) return;
     const snapshot = this.view.snapshots[deviceId];
     if (this.view.phase !== 'connected' || this.view.syncing[deviceId] || !snapshot || !this.view.devices.find(device => device.id === deviceId)?.online || !force && snapshot.threads[threadId]?.ownerAvailable) return;
     const key = historyKey(deviceId, threadId);

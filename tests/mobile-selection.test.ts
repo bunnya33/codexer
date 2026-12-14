@@ -37,6 +37,7 @@ function gate() {
 }
 type FixtureOptions = {
   permissions?: boolean; requests?: InteractiveRequest[]; legacyAgent?: boolean;
+  focused?: { holdDetails: boolean; requests: Record<string, InteractiveRequest[]>; turns?: Record<string, HistoryTurn[]>; delayHistory?: boolean };
   storage?: Record<string, string>; userId?: string; devices?: typeof devices; catalogs?: Record<string, DeviceCatalog>;
   delayDevices?: boolean; delayCatalog?: string; blockedStorage?: boolean; blockedThemeStorage?: boolean;
   filePicker?: (kind?: 'video') => Promise<{ name: string; size: number; mimeType: string; readChunk: (offset: number, length: number) => Promise<string> }[]>;
@@ -54,7 +55,7 @@ type FixtureOptions = {
   notification?: { enabled: boolean; fail?: boolean; wait?: Promise<void>; updates: { path: string; enabled: boolean }[] };
 };
 type TestRelay = {
-  getSnapshot(): { userId: string | null; devicesReady: boolean; phase: string; syncing: Record<string, boolean> };
+  getSnapshot(): { userId: string | null; devicesReady: boolean; phase: string; syncing: Record<string, boolean>; catalogs: Record<string, DeviceCatalog> };
   connect(url: string, username: string, password: string): Promise<void>;
   logout(): Promise<void>; loadCatalog(deviceId: string): Promise<void>; refreshDevices(): Promise<void>;
 };
@@ -66,6 +67,7 @@ async function fixture(options: FixtureOptions = {}) {
   let pendingRequests = options.requests ?? [];
   if (controls) for (const item of Object.values(current.catalogs)) item.models = ['gpt-6.1-sol', 'gpt-6-astra'].map((model, index) => ({ model, displayName: index ? '6 Astra' : '6.1 Sol', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultReasoningEffort: 'high' }));
   const sockets: { onmessage?: (event: { data: string }) => void }[] = [];
+  const focus = new Map<string, string | null>();
   const deviceGate = gate(), catalogGate = gate(), historyGate = gate();
   const uploadRequests: string[] = []; let uploadedFile: { name: string; size: number; mimeType: string };
   const imageUploads: { path: string; name: string; id: string; mimeType: string }[] = [];
@@ -102,7 +104,7 @@ async function fixture(options: FixtureOptions = {}) {
         if (path === '/v1/auth/login') { current.userId = JSON.parse(String(init?.body)).username; return response({ session: 'fixture-token' }); }
         if (path === '/v1/auth/logout' || path === '/v1/auth/active') return response({});
         if (path === '/v1/me') return response({ role: 'user', userId: current.userId });
-        if (path === '/v1/devices') { if (options.delayDevices) await deviceGate.promise; return response({ devices: current.devices }); }
+        if (path === '/v1/devices') { if (options.delayDevices) await deviceGate.promise; return response({ devices: options.focused ? current.devices.map(device => ({ ...device, focusedSync: true, snapshotChunks: true })) : current.devices }); }
         if (path.endsWith('/data') && init?.method === 'DELETE' && options.removal) {
           options.removal.calls.push(path);
           if (options.removal.fail) return new Response(JSON.stringify({error:'device-online'}), {status:409});
@@ -137,7 +139,8 @@ async function fixture(options: FixtureOptions = {}) {
             }
             return response({ threadId, turns: [], nextCursor: options.paging.exhausted ? null : 'earlier-page', generatedAt: 1 });
           }
-          return response({ threadId, turns: options.review?.turns ?? [], nextCursor: null, generatedAt: 1 });
+          if (options.focused?.delayHistory) await historyGate.promise;
+          return response({ threadId, turns: options.focused?.turns?.[threadId] ?? options.review?.turns ?? [], nextCursor: null, generatedAt: 1 });
         }
         if (deviceId && suffix?.includes('/files/')) {
           options.review?.fileCalls?.push({url: String(input), signal: init?.signal});
@@ -195,12 +198,23 @@ async function fixture(options: FixtureOptions = {}) {
         throw new Error(`unexpected-request:${path}`);
       } });
       function snapshot(deviceId: string) {
+        const focusedState = (id: string) => {
+          if (!options.focused) return {};
+          const { turns = {}, requests, holdDetails } = options.focused;
+          const turn = turns[id]?.at(-1);
+          const state = turn ? { status: turn.status === 'inProgress' ? 'active' : 'idle', activeTurnId: turn.status === 'inProgress' ? turn.id : null } : {};
+          if (!holdDetails && focus.get(deviceId) === id) return { ...state, requests: requests[id] ?? [], turns: turns[id]?.map(item => ({ ...item, plan: [], diff: '' })) ?? [] };
+          return { ...state, summaryOnly: true, pendingRequestCount: requests[id]?.length ?? 0,
+            lastTurn: turn && { id: turn.id, status: turn.status, completedAtMs: turn.completedAtMs },
+            requests: [], turns: [], settings: undefined, tokenUsage: null, queuedMessages: undefined, subAgents: undefined };
+        };
         return { protocolVersion: 1, deviceId, epoch: 'fixture', lastSeq: 0, generatedAt: 1, hostname: deviceId, platform: 'darwin',
           agentVersion: options.agentVersions?.[deviceId],
           runtime: { kind: 'official-desktop-ipc', connected: true, experimental: true, capabilities: { observe: true, startTurn: true, interrupt: true, continueTurn: !options.legacyAgent, activeSettingsUpdate: !options.legacyAgent, approvals: true, userInput: true, images: true, modelUpdate: true, effortUpdate: true, ...(!options.legacyAgent ? { maxImages: 20, maxVideoBytes: 512 * 1024 * 1024 } : {}), attachments: true, collaborationModeUpdate: true, permissionsUpdate: !!options.permissions, mcpApprovals: true, subAgents: !!options.subAgents } },
           threads: Object.fromEntries((current.catalogs[deviceId]?.threads ?? []).map(thread => [thread.id, { ...normalizeThread({ ...thread, threadRuntimeStatus: { type: controls?.active ? 'active' : 'idle', activeFlags: [] }, turns: [], requests: [] }, 0), ownerAvailable: true,
             ...(controls ? { settings, activeTurnId: controls.active && !controls.unknownTurn ? 'active-turn' : null, turns: controls.interrupted ? [{ id: 'active-turn', status: 'interrupted', items: [], plan: [], diff: '', truncated: false }] : [], queuedMessages: [{ id: 'queue-1', text: controls.text.slice(0, 1000), imageCount: controls.images.length, createdAt: 1, status: 'queued' }] } : {}),
             ...(options.permissions || options.review ? {settings} : {}), ...(options.review ? {turns: options.review.turns.map(turn => ({...turn, plan:[], diff:''}))} : {}), requests: pendingRequests, subAgents: thread.id === 'recent-pc-a' ? options.subAgents : undefined,
+            ...focusedState(thread.id),
           }])) };
       }
       refresh = () => { for (const socket of sockets) for (const device of current.devices) { socket.onmessage?.({data:JSON.stringify({type:'device.presence',deviceId:device.id,online:device.online})}); socket.onmessage?.({data:JSON.stringify({type:'device.snapshot',snapshot:snapshot(device.id)})}); } };
@@ -216,6 +230,7 @@ async function fixture(options: FixtureOptions = {}) {
             const message = (data: unknown) => this.onmessage?.({ data: JSON.stringify(data) });
             if (value.type === 'client.authenticate') message({ type: 'client.authenticated' });
             if (value.type === 'client.subscribe') {
+              focus.set(value.deviceId, value.focusThreadId);
               message({ type: 'device.snapshot', snapshot: snapshot(value.deviceId) });
               message({ type: 'sync.ready', deviceId: value.deviceId, epoch: 'fixture', lastSeq: 0 });
             }
@@ -279,8 +294,130 @@ async function fixture(options: FixtureOptions = {}) {
     await vi.waitFor(() => expect(dom.window.document.querySelector(`[aria-label="${label}"]`)).toBeNull());
   };
   const close = () => { deviceGate.release(); catalogGate.release(); historyGate.release(); app().close(); dom.window.close(); };
-  return { dom, current, historyRequests, uploadRequests, imageUploads, earlierRequests, commands, errors, app, header, click, closeDialog, close, deviceGate, catalogGate, historyGate, refresh };
+  return { dom, current, focus, historyRequests, uploadRequests, imageUploads, earlierRequests, commands, errors, app, header, click, closeDialog, close, deviceGate, catalogGate, historyGate, refresh };
 }
+
+it('focuses only the selected conversation and leaves sending disabled until its details arrive', async () => {
+  const focused = { holdDetails: false, requests: {} };
+  const test = await fixture({ focused });
+  const send = () => test.dom.window.document.querySelector('[aria-label="发送消息"]');
+  try {
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('recent-pc-a'));
+    await vi.waitFor(() => expect(test.focus.get('pc-b')).toBeNull());
+    expect(test.historyRequests).toEqual(['/v1/devices/pc-a/threads/recent-pc-a/turns']);
+    test.historyRequests.length = 0;
+    focused.holdDetails = true;
+    await selectDraftThread(test, 'older-pc-a');
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('older-pc-a'));
+    await vi.waitFor(() => expect(test.app().relay.getSnapshot().syncing['pc-a']).toBe(false));
+    writeDraft(test, '等详情到达');
+    await vi.waitFor(() => expect(send()?.getAttribute('aria-disabled')).toBe('true'));
+    expect(test.historyRequests).toEqual(['/v1/devices/pc-a/threads/older-pc-a/turns']);
+    focused.holdDetails = false;
+    test.refresh();
+    await vi.waitFor(() => expect(send()?.getAttribute('aria-disabled')).not.toBe('true'));
+    expect(composer(test).value).toBe('等详情到达');
+    expect(test.commands).toEqual([]);
+    expect(test.errors).toEqual([]);
+  } finally { test.close(); }
+});
+
+it('marks a background conversation as finished and shows cached text before fetching its result on return', async () => {
+  const turn: HistoryTurn = { id: 'turn-b', status: 'inProgress', truncated: false,
+    items: [{ id: 'reply-b', type: 'agentMessage', phase: 'final_answer', text: '此前已读的回答', truncated: false }] };
+  const focused = { holdDetails: false, delayHistory: false, requests: {}, turns: { 'older-pc-a': [turn] } };
+  const test = await fixture({ focused });
+  const doc = test.dom.window.document;
+  const stream = () => doc.querySelector('[data-testid="conversation-stream"]')?.textContent;
+  try {
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('recent-pc-a'));
+    await selectDraftThread(test, 'older-pc-a');
+    await vi.waitFor(() => expect(stream()).toContain('此前已读的回答'));
+    await selectDraftThread(test, 'recent-pc-a');
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('recent-pc-a'));
+    await vi.waitFor(() => expect(doc.querySelector('[aria-label="older-pc-a，fixture，进行中"]')).not.toBeNull());
+    test.historyRequests.length = 0;
+    turn.status = 'completed';
+    turn.completedAtMs = Date.now();
+    turn.items[0]!.text = '此前已读的回答，补上最终结果';
+    test.refresh();
+    await vi.waitFor(() => expect(doc.querySelector('[aria-label="older-pc-a，fixture，刚完成"]')).not.toBeNull());
+    expect(test.historyRequests).toEqual([]);
+    expect(doc.body.textContent).not.toContain('最终结果');
+    focused.holdDetails = focused.delayHistory = true;
+    await test.click('older-pc-a，fixture，刚完成');
+    await vi.waitFor(() => expect(stream()).toContain('此前已读的回答'));
+    expect(stream()).not.toContain('最终结果');
+    expect(test.historyRequests).toEqual(['/v1/devices/pc-a/threads/older-pc-a/turns']);
+    test.historyGate.release();
+    await vi.waitFor(() => expect(stream()).toContain('补上最终结果'));
+    expect(test.errors).toEqual([]);
+  } finally { test.close(); }
+});
+
+it('keeps an unfinished answer when the selected request is reduced to a background summary', async () => {
+  const request = reviewQuestions('asyncMessage');
+  request.details.questions = [{ id: 'platform', question: '先测哪个平台？', options: [] }];
+  const focused = { holdDetails: false, requests: { 'recent-pc-a': [request] } };
+  const test = await fixture({ focused });
+  const answer = () => test.dom.window.document.querySelector<HTMLInputElement>('[aria-label="回答：先测哪个平台？"]');
+  try {
+    await vi.waitFor(() => expect(answer()).not.toBeNull());
+    answerInput(test, '回答：先测哪个平台？', '先测试安卓');
+    await selectDraftThread(test, 'older-pc-a');
+    await vi.waitFor(() => expect(test.dom.window.document.querySelector('[aria-label="recent-pc-a，fixture，1 项待处理"]')).not.toBeNull());
+    expect(answer()).toBeNull();
+    await selectDraftThread(test, 'recent-pc-a');
+    await vi.waitFor(() => expect(answer()?.value).toBe('先测试安卓'));
+    expect(test.commands).toEqual([]);
+    expect(test.errors).toEqual([]);
+  } finally { test.close(); }
+});
+
+it('shows pending counts from a summary and loads the question only on entering its conversation', async () => {
+  const focused = { holdDetails: false, requests: { 'older-pc-a': [reviewQuestions()] } };
+  const test = await fixture({ focused });
+  const doc = test.dom.window.document;
+  try {
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('recent-pc-a'));
+    await vi.waitFor(() => expect(doc.querySelector('[data-testid="device-activity-list"]')?.textContent).toContain('1 项待处理'));
+    expect(doc.body.textContent).not.toContain('选择布局');
+    test.historyRequests.length = 0;
+    focused.holdDetails = true;
+    await test.click('older-pc-a，fixture，1 项待处理');
+    await vi.waitFor(() => expect(test.focus.get('pc-a')).toBe('older-pc-a'));
+    expect(test.header()).toContain('older-pc-a');
+    expect(doc.body.textContent).not.toContain('选择布局');
+    focused.holdDetails = false;
+    test.refresh();
+    await vi.waitFor(() => expect(doc.body.textContent).toContain('选择布局'));
+    expect(test.historyRequests).toEqual(['/v1/devices/pc-a/threads/older-pc-a/turns']);
+    expect(test.errors).toEqual([]);
+  } finally { test.close(); }
+});
+
+it('does not sort the catalog again on snapshot refresh until running states change', async () => {
+  const controls = { active: false, text: '', images: [] };
+  const test = await fixture({ controls });
+  try {
+    await vi.waitFor(() => expect(test.header()).toContain('recent-pc-a'));
+    await vi.waitFor(() => expect(test.app().relay.getSnapshot().syncing['pc-a']).toBe(false));
+    const summary = test.app().relay.getSnapshot().catalogs['pc-a']!.threads[0]!;
+    const timestamp = summary.updatedAt;
+    const sorted = vi.fn(() => timestamp);
+    Object.defineProperty(summary, 'updatedAt', { get: sorted });
+    for (let i = 0; i < 3; i++) {
+      test.refresh();
+      await new Promise<void>(resolve => test.dom.window.requestAnimationFrame(() => resolve()));
+    }
+    expect(sorted).not.toHaveBeenCalled();
+    controls.active = true;
+    test.refresh();
+    await vi.waitFor(() => expect(test.dom.window.document.querySelector('[aria-label="正在运行：recent-pc-a"]')).not.toBeNull());
+    expect(sorted).toHaveBeenCalled();
+    expect(test.errors).toEqual([]);
+  } finally { test.close(); }
+});
 
 it('shows agent messages, historical start events and the actual wait inline before and after completion', async () => {
   const child: RemoteSubAgent = {threadId:'child', name:'Linnaeus', status:'completed', statusSource:'thread'};

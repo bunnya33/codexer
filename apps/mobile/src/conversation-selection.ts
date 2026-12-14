@@ -29,10 +29,15 @@ export function useConversationSelection(view: RelayView) {
     ? (view.devices.find(device => device.id === wanted.deviceId) ?? view.devices[0])?.id ?? ''
     : '';
   const catalog = view.catalogs[deviceId];
-  const available = catalog?.threads.filter(thread => !thread.archived);
-  const threadId = available?.find(thread => deviceId === wanted.deviceId && thread.id === wanted.threadId)?.id
-    ?? available?.sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id
-    ?? '';
+  const threadId = useMemo(() => {
+    let latest: NonNullable<typeof catalog>['threads'][number] | undefined;
+    for (const thread of catalog?.threads ?? []) {
+      if (thread.archived) continue;
+      if (deviceId === wanted.deviceId && thread.id === wanted.threadId) return thread.id;
+      if (!latest || thread.updatedAt > latest.updatedAt) latest = thread;
+    }
+    return latest?.id ?? '';
+  }, [catalog, deviceId, wanted.deviceId, wanted.threadId]);
   const settled = !!scope && ready && view.devicesReady && (!deviceId || !!catalog);
 
   useEffect(() => {

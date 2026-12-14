@@ -1,4 +1,4 @@
-import { useMemo, useReducer, useRef } from 'react';
+import { useCallback, useMemo, useReducer, useRef } from 'react';
 import type { ImagePickerAsset } from 'expo-image-picker';
 import type { AttachmentAsset } from './attachment-picker';
 import type { PreparedPlan } from './plan-review';
@@ -19,7 +19,7 @@ export function useConversationDraft(scope: string, deviceId: string, threadId: 
   const key = JSON.stringify([deviceId, threadId]);
   // Captured setters keep uploads and send acknowledgements attached to their original conversation.
   // A logout/server/account change invalidates every outstanding callback, even after logging back in.
-  const isCurrent = () => !!scope && !!deviceId && !!threadId && currentDrafts.current === drafts;
+  const isCurrent = useCallback(() => !!scope && !!deviceId && !!threadId && currentDrafts.current === drafts, [scope, deviceId, threadId, drafts]);
   const getDraft = () => drafts.get(key) ?? empty;
   const update = (change: (current: ConversationDraft) => ConversationDraft) => {
     if (!isCurrent()) return;

@@ -47,20 +47,30 @@ Qt Agent 0.2.38 splits a turn exceeding 80 items or the page byte budget into co
 2. Connect `/v1/ws/client`.
 3. Send `{type:"client.authenticate", ticket}` within 5 seconds.
 4. Wait for `client.authenticated`.
-5. Send `{type:"client.subscribe", deviceId, epoch?, lastSeq?}`.
+5. Send `{type:"client.subscribe", deviceId, epoch?, lastSeq?, focusThreadId?}`.
 
 The Relay serializes replay and live delivery and responds:
 
 ```text
 sync.begin (mode = snapshot or replay)
-device.snapshot OR zero or more device.event messages
+device.snapshot OR a complete snapshot batch OR zero or more device.event messages
 sync.ready
 device.presence
 live device.event messages
 catalog.updated (fetch the catalog REST endpoint again)
 ```
 
-Store each device's snapshot together with its epoch and last sequence. Apply each event through `reduceEvent`. A gap, duplicate, or epoch mismatch must trigger a new subscribe without a cursor. Cache presence separately: a cached active turn is not proof that the PC is online. An unavailable thread or non-respondable request must disable the corresponding controls.
+When `GET /v1/devices` advertises `focusedSync: true`, the mobile client requests the catalog and subscribes with `focusThreadId: null` for list status, or the open thread ID for that thread's live preview. Other threads are summaries with `summaryOnly: true`, status, optional last-turn identity and completion status, and a pending request count. Their turns and requests are empty and token usage is null. Omitting `focusThreadId` preserves the original full-preview behavior. The same projection applies to snapshots, replay and live updates. Each change retains its device sequence number.
+
+Switching conversations replaces the subscription without a cursor. Reuse a cursor only for the last acknowledged focus. Switching away leaves the task running on the PC. Only the open conversation requests history, initially up to five turns. Scrolling toward the top loads earlier pages. The offline snapshot fallback accepts `?summaryOnly=1` and an optional `focusThreadId`.
+
+Clients may request `/v1/ws/client?syncThreads=30&syncChunks=1`. A supporting Relay marks devices with a saved snapshot as `snapshotChunks: true` in `GET /v1/devices`. For an online device with this flag, subscribe directly without fetching the same snapshot over HTTP. Older Relays ignore the query option. Clients that omit it still receive a single `device.snapshot`.
+
+For negotiated snapshots larger than 128 KiB, including live replacements, the Relay sends consecutive text messages. Each carries the same `deviceId`, `epoch` and `lastSeq`. The first message (`sync.snapshot.begin`) carries `threadCount` and the snapshot with an empty `threads` object. Each `sync.snapshot.part` carries a `threads` map. Publish the snapshot only at `sync.snapshot.end` after verifying the cursor, unique thread IDs, record keys and total count. Discard incomplete batches on disconnect. A batch end does not replace `sync.ready`.
+
+The mobile client prioritizes the active conversation's PC and serializes full-device transfers on chunk-capable Relays without focused sync. Only verified parts or cursor progress for that device count toward its sync deadline. When other traffic continues but a device stalls for 30 seconds, request a fresh snapshot once. Reconnect if that request stalls for 30 seconds or the initial sync is silent for 60 seconds.
+
+Store each device's snapshot together with its epoch and last sequence. Apply each event through `reduceEvent`. A gap or epoch mismatch must trigger a new subscribe without a cursor. Ignore events already applied in the same epoch. Cache presence separately: a cached active turn is not proof that the PC is online. An unavailable thread or non-respondable request must disable the corresponding controls.
 
 Events are retained for 24 hours; replay is limited to 1000 contiguous events. Missing events, retention expiry, or an Agent restart result in a snapshot fallback.
 

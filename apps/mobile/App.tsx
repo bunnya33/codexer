@@ -31,6 +31,8 @@ import { ImageViewer } from './src/image-viewer';
 import { historyKey, relay } from './src/relay';
 import { useTheme } from './src/styles';
 import { Directory } from './src/directory';
+import { useSessionActivity, type SessionActivity } from './src/session-activity';
+import { ActivityBanner, ActivityList } from './src/session-activity-panel';
 import { appDisplayName } from './src/branding';
 import { ScreenAwakeProvider } from './src/screen-awake';
 import { Login } from './src/login';
@@ -178,6 +180,7 @@ function AppContent() {
     earlierRequest.current = null;
     scrollPosition.current.reset();
     scrollToBottom();
+    relay.setActiveThread(deviceId, threadId);
     if (deviceId && threadId) void relay.loadHistory(deviceId, threadId);
     return () => { if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current); };
   }, [deviceId, threadId, scrollToBottom]);
@@ -189,16 +192,46 @@ function AppContent() {
   const imageLimit = Math.min(MAX_IMAGES, snapshot?.runtime.capabilities.maxImages ?? 4);
   const videoLimit = snapshot?.runtime.capabilities.maxVideoBytes ?? MAX_ATTACHMENT_BYTES;
   const thread = snapshot?.threads[threadId];
+  const deviceSynced = view.phase === 'connected' && !!device?.online && !view.syncing[deviceId] && !!snapshot?.runtime.connected;
+  const activityVisible = deviceSynced || (device?.focusedSync && device.online && view.phase === 'connected' && snapshot?.runtime.connected);
+  const activity = useSessionActivity(draftScope, deviceId, threadId, activityVisible ? snapshot : undefined, catalog);
+  const [atTail, setAtTail] = useState(false);
+  const noteTail = useCallback(() => {
+    const { height, offset, viewport } = scrollPosition.current.metrics;
+    setAtTail(viewport > 0 && height > 0 && height - viewport - offset <= 24);
+  }, []);
   const questionRequestIds = useMemo(() => thread?.requests.filter(request => request.details.source === 'asyncMessage').map(request => request.id) ?? [], [thread?.requests]);
-  const summary = catalog?.threads.find(item => item.id === threadId);
+  const summary = useMemo(() => catalog?.threads.find(item => item.id === threadId), [catalog, threadId]);
   const project = catalog?.projects.find(item => item.id === summary?.projectId);
   const history = view.histories[historyKey(deviceId, threadId)];
-  useEffect(() => { if (view.phase === 'connected' && deviceId && threadId && device?.online && !view.syncing[deviceId]) { relay.watchThread(deviceId, threadId); if (!history || history.error) void relay.loadHistory(deviceId, threadId); } }, [view.phase, deviceId, threadId, device?.online, view.syncing[deviceId], snapshot?.epoch, thread?.ownerAvailable]);
-  useEffect(() => { if (view.phase !== 'connected' || !deviceId || !threadId || !device?.online || view.syncing[deviceId] || thread?.ownerAvailable) return; const timer = setInterval(() => relay.watchThread(deviceId, threadId), 16000); return () => clearInterval(timer); }, [view.phase, deviceId, threadId, device?.online, view.syncing[deviceId], thread?.ownerAvailable]);
-  const ready = view.phase === 'connected' && !!device?.online && !view.syncing[deviceId] && !!thread?.ownerAvailable && ['idle', 'active'].includes(thread.status);
+  useEffect(() => {
+    if (view.phase !== 'connected' || !deviceId || !threadId || !device?.online || view.syncing[deviceId]) return;
+    if (history?.error) void relay.loadHistory(deviceId, threadId);
+    if (thread?.ownerAvailable) return;
+    relay.watchThread(deviceId, threadId);
+    const timer = setInterval(() => relay.watchThread(deviceId, threadId), 16000);
+    return () => clearInterval(timer);
+  }, [view.phase, deviceId, threadId, device?.online, view.syncing[deviceId], snapshot?.epoch, thread?.ownerAvailable]);
+  const ready = view.phase === 'connected' && !!device?.online && !view.syncing[deviceId] && !thread?.summaryOnly && !!thread?.ownerAvailable && ['idle', 'active'].includes(thread.status);
   const turns = useMemo(() => {
     return mergeTurnHistory(history?.turns ?? [], thread?.turns ?? [], 'latest', thread?.status === 'active' ? thread.activeTurnId : null);
   }, [history?.turns, thread?.turns, thread?.status, thread?.activeTurnId]);
+  const finished = activity.entries.find(row => row.id === threadId && row.state === 'finished');
+  const finishedId = finished?.turnId;
+  const finishedRef = useRef(finished);
+  finishedRef.current = finished;
+  const displayedTurn = turns.at(-1);
+  const visibleResult = !!displayedTurn?.items.length && displayedTurn.id === finishedId && displayedTurn.status === 'completed';
+  useEffect(() => {
+    if (!finishedId || !visibleResult || !atTail || drawerOpen || menuOpen || preview || browserProject?.open) return;
+    const timer = setTimeout(() => {
+      const foreground = Platform.OS === 'web' ? document.visibilityState === 'visible' : AppState.currentState === 'active';
+      const { height, offset, viewport } = scrollPosition.current.metrics;
+      const latest = finishedRef.current;
+      if (foreground && latest && latest.turnId === finishedId && viewport > 0 && height > 0 && height - offset - viewport <= 24) activity.markRead(latest);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [finishedId, visibleResult, atTail, drawerOpen, menuOpen, preview, browserProject?.open, activity.markRead]);
   const chatUsage = useMemo(() => currentThreadUsage(thread?.usage, thread?.tokenUsage, turns), [thread?.usage, thread?.tokenUsage, turns]);
   const subAgents = useMemo(() => conversationSubAgents(thread, turns), [thread, turns]);
   // Preserve the pre-update follow state across card insertion. Size callbacks
@@ -219,13 +252,18 @@ function AppContent() {
     setPreview({ images: images.map(image => ({ source: { uri: image.uri }, name: image.name })), index });
   };
   const changedTurn = thread?.status === 'active' ? turns.find(turn => turn.id === thread.activeTurnId && !!turn.fileChanges?.length) : undefined;
-  const hasTruncatedContent = turns.some(turn => turn.truncated || turn.items.some(item => item.truncated));
-  const rows = useMemo(() => buildDirectoryRows({catalog, snapshot: device?.online ? snapshot : undefined, deviceId, expandedProjects, search}), [catalog, device?.online, deviceId, expandedProjects, search, snapshot]);
+  const hasTruncatedContent = useMemo(() => turns.some(turn => turn.truncated || turn.items.some(item => item.truncated)), [turns]);
+  // The directory uses only the running IDs from a snapshot. A streamed token
+  // should not cause every project and history entry to be filtered and sorted.
+  const runningIds = useMemo(() => device?.online && snapshot?.runtime.connected && snapshot.deviceId === deviceId
+    ? JSON.stringify(Object.keys(snapshot.threads).filter(id => snapshot.threads[id]?.status === 'active').sort())
+    : '[]', [device?.online, snapshot, deviceId]);
+  const rows = useMemo(() => buildDirectoryRows({catalog, snapshot: device?.online ? snapshot : undefined, deviceId, expandedProjects, search}), [catalog, deviceId, expandedProjects, search, runningIds]);
 
   const connect = async (url: string, username: string, password: string) => { setLoginBusy(true); try { await relay.connect(url, username, password, true); } catch { /* Error appears in the login view. */ } finally { setLoginBusy(false); } };
-  const showConversationNotice = (message: string) => {
+  const showConversationNotice = useCallback((message: string) => {
     if (draftIsCurrent() && currentStreamKey.current === streamKey) relay.showNotice(message);
-  };
+  }, [draftIsCurrent, streamKey]);
   const selectThread = (id: string) => { setThreadId(id); setDrawerOpen(false); };
   const createProject = async (payload: Extract<RemoteCommand['payload'], { type: 'project.create' }>) => {
     const target = projectDeviceId;
@@ -264,7 +302,7 @@ function AppContent() {
     finally { setManaging(false); }
   };
   const unknownForks = useRef(new Set<string>());
-  const forkReply = async (turnId: string) => {
+  const forkReply = useCallback(async (turnId: string) => {
     if (!ready || thread?.status !== 'idle' || commandLock.current) return;
     const scope = currentStreamKey.current;
     const key = JSON.stringify([deviceId, threadId, turnId]);
@@ -302,7 +340,7 @@ function AppContent() {
       commandLock.current = false;
       setBusy(false);
     }
-  };
+  }, [ready, thread?.status, deviceId, threadId, setThreadId, showConversationNotice]);
   const send = async (payload: RemoteCommand['payload'], clearDraft = false) => {
     if (commandLock.current) return false;
     commandLock.current = true; setBusy(true);
@@ -417,7 +455,7 @@ function AppContent() {
     setFiles(current => current.filter(item => item.key !== file.key));
     if (file.id) void relay.removeAttachment(deviceId, threadId, file.id).catch(() => {});
   };
-  const activeSettingsEnabled = thread?.status === 'idle' || (thread?.status === 'active' && snapshot?.runtime.capabilities.activeSettingsUpdate === true);
+  const activeSettingsEnabled = ready && (thread?.status === 'idle' || (thread?.status === 'active' && snapshot?.runtime.capabilities.activeSettingsUpdate === true));
   const lastTurn = thread?.turns.at(-1);
   const lastError = lastTurn?.errors?.at(-1);
   const retryableFailure = lastTurn?.status === 'failed' && lastError?.willRetry === false &&
@@ -431,7 +469,7 @@ function AppContent() {
     const current = () => {
       const latest = relay.getSnapshot(), pc = latest.snapshots[deviceId], target = pc?.threads[threadId];
       if (!draftIsCurrent() || currentStreamKey.current !== selectedStream || getDraft() !== composerDraft) throw new Error('草稿或会话已变化，待执行内容已保留，请重新发送。');
-      if (latest.phase !== 'connected' || !latest.devices.find(d => d.id === deviceId)?.online || latest.syncing[deviceId] || !target?.ownerAvailable || target.status !== 'idle') throw new Error('请等待设备连接且当前任务结束后，再执行此方案。');
+      if (latest.phase !== 'connected' || !latest.devices.find(d => d.id === deviceId)?.online || latest.syncing[deviceId] || !target?.ownerAvailable || target.summaryOnly || target.status !== 'idle') throw new Error('请等待设备连接且当前任务结束后，再执行此方案。');
       const sourceTurn = mergeTurnHistory(latest.histories[historyKey(deviceId, threadId)]?.turns ?? [], target.turns).find(turn => turn.id === plan.turnId);
       const source = sourceTurn?.items.find(item => item.id === plan.itemId);
       if (!source || !sourceTurn || !completePlan(source, sourceTurn.status) || source.text !== plan.text) throw new Error('方案内容已变化或尚未完整同步，请重新打开方案准备执行。');
@@ -485,7 +523,7 @@ function AppContent() {
     if (mode === thread.settings.collaborationMode) return true;
     return send({ type: 'thread.mode.update', threadId, mode, expectedMode: thread.settings.collaborationMode ?? null, expectedModel: thread.settings.model, expectedEffort: thread.settings.reasoningEffort });
   };
-  const loadEarlier = () => {
+  const loadEarlier = useCallback(() => {
     if (!deviceId || !threadId || !device?.online || view.phase !== 'connected' || !history?.nextCursor || history.loading || earlierRequest.current || olderAnchor.current) return;
     const request = { key: streamKey, cursor: history.nextCursor };
     earlierRequest.current = request;
@@ -502,10 +540,60 @@ function AppContent() {
         if (olderAnchor.current === anchor) olderAnchor.current = null;
       }
     });
-  };
+  }, [deviceId, threadId, device?.online, view.phase, history, streamKey]);
   loadEarlierRef.current = loadEarlier;
 
-  const directory = <Directory visible={wide || drawerOpen} view={view} deviceId={deviceId} threadId={threadId} rows={rows} search={search} wide={wide} managing={managing} paddingTop={wide ? 0 : insets.top} paddingBottom={wide ? 0 : insets.bottom} setSearch={setSearch}
+  // Unrelated socket events and composer keystrokes must not invalidate every
+  // visible message, including the action context inside the list.
+  const canEdit = ready && thread?.status === 'idle' && snapshot?.runtime.capabilities.editMessage === true;
+  const canFork = ready && !busy && thread?.status === 'idle' && snapshot?.runtime.capabilities.forkThread === true;
+  const deviceCount = view.devices.length;
+  const messageStream = useMemo(() => (
+    <MessageActionsProvider key={JSON.stringify([draftScope,deviceId,threadId])} deviceId={deviceId} threadId={threadId} canEdit={canEdit} canFork={canFork} onForkReply={forkReply} onFork={setThreadId} onSelection={active=>{if(active)markScrollIntent('up');}}>
+    <ConversationViewport onScrollIntent={markScrollIntent}><FlatList key={historyKey(deviceId, threadId)} ref={listRef} testID="conversation-stream" data={turns} keyExtractor={item => item.id} style={s.stream} contentContainerStyle={[s.streamContent, wide && s.desktopContent]} initialNumToRender={8} windowSize={7} maxToRenderPerBatch={3} maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+      onScroll={event => {
+        if (currentStreamKey.current !== streamKey) return;
+        const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+        const previous = scrollPosition.current.metrics;
+        setShowJumpToBottom(scrollPosition.current.readScroll({height: contentSize.height, offset: contentOffset.y, viewport: layoutMeasurement.height}));
+        noteTail();
+        if (scrollPosition.current.shouldFollow) {
+          // A scroll offset alone must not create another scroll-to-end loop.
+          // Follow new geometry; explicit input can always leave a settled list.
+          if ((previous.height !== contentSize.height || previous.viewport !== layoutMeasurement.height) && contentSize.height - layoutMeasurement.height - contentOffset.y > 1) scrollToBottom();
+        } else if (contentOffset.y < previous.offset - 1 && scrollPosition.current.nearTop) loadEarlierRef.current();
+      }} scrollEventThrottle={32}
+      onScrollBeginDrag={Platform.OS === 'web' ? undefined : () => markScrollIntent()}
+      onLayout={event => {
+        if (currentStreamKey.current !== streamKey) return;
+        setShowJumpToBottom(scrollPosition.current.layout(event.nativeEvent.layout.height));
+        noteTail();
+        if (scrollPosition.current.shouldFollow) scrollToBottom();
+      }}
+      onContentSizeChange={(_width, height) => {
+        if (currentStreamKey.current !== streamKey) return;
+        setShowJumpToBottom(scrollPosition.current.contentSize(height));
+        noteTail();
+        if (olderAnchor.current && !history?.loading) {
+          const anchor = olderAnchor.current; olderAnchor.current = null;
+          listRef.current?.scrollToOffset({offset: Math.max(0, anchor.offset + height - anchor.height), animated: false});
+        } else if (scrollPosition.current.shouldFollow) scrollToBottom();
+      }} refreshing={!!history?.nextCursor && !!history.loading}
+      onRefresh={Platform.OS !== 'web' && history?.nextCursor ? loadEarlier : undefined}
+      renderItem={({ item }) => <TurnView turn={item} steps={thread?.turns.find(turn => turn.id === item.id)?.plan} active={item.id === thread?.activeTurnId && thread?.status === 'active'} deviceId={deviceId} threadId={threadId} onImage={openImage} questionRequestIds={questionRequestIds} agents={subAgents} onInspectDetails={inspectDetails} />}
+      ListHeaderComponent={history?.nextCursor ? <Pressable accessibilityRole="button" accessibilityLabel="加载更早消息" disabled={history.loading} onPress={loadEarlier} style={s.earlier}>{history.loading ? <ActivityIndicator size="small" color={c.accent} /> : <Text style={s.earlierText}>{Platform.OS === 'web' ? '加载更早消息' : '下拉加载更早消息'}</Text>}</Pressable> : null}
+      ListEmptyComponent={thread?.requests.length ? null : <View style={s.chatEmpty}><Terminal size={30} color={c.accent} /><Text style={s.chatEmptyTitle}>{threadId ? history?.loading || thread?.summaryOnly ? '正在读取会话' : '开始对话' : deviceCount ? '选择 PC Agent 和会话' : '等待 PC Agent 登录'}</Text><Text style={s.chatEmptySub}>{threadId ? '消息将在这里显示' : deviceCount ? '从左侧选择要控制的 PC Agent' : '在 PC 上使用同一账号登录，即可在这里选择控制端'}</Text></View>}
+      ListFooterComponent={<View>{!!history?.error && <Text style={s.error}>{history.error}</Text>}{thread?.requests.map(request => <DrawerSwipeBlock key={request.id}><RequestPanel request={request} deviceId={deviceId} threadId={threadId} enabled={ready && !busy} send={async payload => { const result = await relay.sendCommand(deviceId, payload); if (result.status !== 'succeeded') throw new Error(result.code); }} /></DrawerSwipeBlock>)}</View>} /></ConversationViewport>
+    </MessageActionsProvider>
+  ), [draftScope, deviceId, threadId, canEdit, canFork, forkReply, setThreadId, markScrollIntent,
+    turns, s, wide, streamKey, noteTail, scrollToBottom, history, loadEarlier, thread, openImage,
+    questionRequestIds, subAgents, inspectDetails, c.accent, deviceCount, ready, busy]);
+
+  const openActivity = (row: SessionActivity) => {
+    selectThread(row.id);
+    if (threadId === row.id) scrollToBottom();
+  };
+  const directory = <Directory activity={<ActivityList key={deviceId} rows={activity.entries} pending={activity.pending} onSelect={openActivity} />} visible={wide || drawerOpen} view={view} deviceId={deviceId} threadId={threadId} rows={rows} search={search} wide={wide} managing={managing} paddingTop={wide ? 0 : insets.top} paddingBottom={wide ? 0 : insets.bottom} setSearch={setSearch}
     selectDevice={setDeviceId} selectThread={selectThread}
     toggleProject={id => setExpandedProjects(current => current.includes(`${deviceId}:${id}`) ? current.filter(value => value !== `${deviceId}:${id}`) : [...current, `${deviceId}:${id}`])}
     createProject={() => { setProjectDeviceId(deviceId); setDrawerOpen(false); }} projectActions={project => { setActionProject({ ...project, deviceId }); setDrawerOpen(false); }} threadActions={item => { setDrawerOpen(false); setNewName(item.title); setActionThread({ id: item.id, title: item.title }); }}
@@ -519,7 +607,7 @@ function AppContent() {
   const submitDisabled = !ready || busy || (!!composerDraft.preparedPlan && thread?.status !== 'idle') || (emptyComposer && !continueMode && !stopMode) || (thread?.status === 'active' && !thread.activeTurnId) || images.some(image => image.loading || !!image.error) || files.some(file => file.loading || !!file.error || !file.id);
   const settings = thread?.settings ?? summary?.settings;
   return <ModelPricingContext.Provider value={view.modelPricing?.catalog ?? defaultModelPricing}><View style={s.safe}><StatusBar style={theme.dark ? "light" : "dark"} />
-    <RequestDraftProvider scope={draftScope} deviceId={deviceId} threadId={threadId} requests={view.phase === 'connected' && device?.online && !view.syncing[deviceId] ? thread?.requests : undefined}><PlanPreparationContext.Provider value={plan => { preparePlan(plan); }}><FileViewerProvider deviceId={deviceId} threadId={threadId}><PreviewContext.Provider value={previewContext}><ProjectBrowseContext.Provider value={project?()=>setBrowserProject({deviceId,id:project.id,open:true}):undefined}><ConversationDrawer wide={wide} open={drawerOpen} onOpenChange={setDrawerOpen} directory={directory}>
+    <RequestDraftProvider scope={draftScope} deviceId={deviceId} threadId={threadId} requests={deviceSynced && !thread?.summaryOnly ? thread?.requests : undefined}><PlanPreparationContext.Provider value={plan => { preparePlan(plan); }}><FileViewerProvider deviceId={deviceId} threadId={threadId}><PreviewContext.Provider value={previewContext}><ProjectBrowseContext.Provider value={project?()=>setBrowserProject({deviceId,id:project.id,open:true}):undefined}><ConversationDrawer wide={wide} open={drawerOpen} onOpenChange={setDrawerOpen} directory={directory}>
     <SafeAreaView style={s.page} edges={['top', 'left', 'right', 'bottom']}>
     <ConversationKeyboard>
       <ConversationControls key={`controls:${draftScope}:${deviceId}:${threadId}`} text={draft} onChangeText={setDraft}
@@ -552,43 +640,17 @@ function AppContent() {
         onArchive={() => { void manageThread({ type: 'thread.archive', threadId }); }}
         onDelete={() => { const title = summary?.title ?? thread?.title ?? threadId; void confirmAction('删除会话', `这将永久删除“${title}”，删除后无法恢复。确定删除吗？`).then(confirmed => { if (confirmed) void manageThread({ type: 'thread.delete', threadId }); }); }}
         deviceId={deviceId} threadId={threadId} agents={subAgents} supported={!!snapshot?.runtime.capabilities.subAgents}
-        synchronized={view.phase === 'connected' && !!device?.online && !!snapshot?.runtime.connected && !!thread?.ownerAvailable && !view.syncing[deviceId]}
+        synchronized={deviceSynced && !thread?.summaryOnly && !!thread?.ownerAvailable}
         truncated={!!thread?.subAgentsTruncated} hasTruncatedContent={hasTruncatedContent} onDrawer={wide ? undefined : () => setDrawerOpen(true)}
         onRefresh={() => { void relay.loadHistory(deviceId, threadId).catch(() => showConversationNotice('会话刷新失败，请重试。')); relay.watchThread(deviceId, threadId, true); }}
         onInfo={() => relay.showNotice('部分长记录受传输大小限制。完整内容可在本机 Codex 查看；更早消息可在会话顶部加载。')} />
-      <MessageActionsProvider key={JSON.stringify([draftScope,deviceId,threadId])} deviceId={deviceId} threadId={threadId} canEdit={ready&&thread?.status==='idle'&&snapshot?.runtime.capabilities.editMessage===true} canFork={ready && !busy && thread?.status === 'idle' && snapshot?.runtime.capabilities.forkThread === true} onForkReply={forkReply} onFork={setThreadId} onSelection={active=>{if(active)markScrollIntent('up');}}>
-      <ConversationViewport onScrollIntent={markScrollIntent}><FlatList key={historyKey(deviceId, threadId)} ref={listRef} testID="conversation-stream" data={turns} keyExtractor={item => item.id} style={s.stream} contentContainerStyle={[s.streamContent, wide && s.desktopContent]} initialNumToRender={8} windowSize={7} maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-        onScroll={event => {
-          if (currentStreamKey.current !== streamKey) return;
-          const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-          const previous = scrollPosition.current.metrics;
-          setShowJumpToBottom(scrollPosition.current.readScroll({height: contentSize.height, offset: contentOffset.y, viewport: layoutMeasurement.height}));
-          if (scrollPosition.current.shouldFollow) {
-            // A scroll offset alone must not create another scroll-to-end loop.
-            // Follow new geometry; explicit input can always leave a settled list.
-            if ((previous.height !== contentSize.height || previous.viewport !== layoutMeasurement.height) && contentSize.height - layoutMeasurement.height - contentOffset.y > 1) scrollToBottom();
-          } else if (contentOffset.y < previous.offset - 1 && scrollPosition.current.nearTop) loadEarlierRef.current();
-        }} scrollEventThrottle={32}
-        onScrollBeginDrag={Platform.OS === 'web' ? undefined : () => markScrollIntent()}
-        onLayout={event => {
-          if (currentStreamKey.current !== streamKey) return;
-          setShowJumpToBottom(scrollPosition.current.layout(event.nativeEvent.layout.height));
-          if (scrollPosition.current.shouldFollow) scrollToBottom();
-        }}
-        onContentSizeChange={(_width, height) => {
-          if (currentStreamKey.current !== streamKey) return;
-          setShowJumpToBottom(scrollPosition.current.contentSize(height));
-          if (olderAnchor.current && !history?.loading) {
-            const anchor = olderAnchor.current; olderAnchor.current = null;
-            listRef.current?.scrollToOffset({offset: Math.max(0, anchor.offset + height - anchor.height), animated: false});
-          } else if (scrollPosition.current.shouldFollow) scrollToBottom();
-        }} refreshing={!!history?.nextCursor && !!history.loading}
-        onRefresh={Platform.OS !== 'web' && history?.nextCursor ? loadEarlier : undefined}
-        renderItem={({ item }) => <TurnView turn={item} steps={thread?.turns.find(turn => turn.id === item.id)?.plan} active={item.id === thread?.activeTurnId && thread?.status === 'active'} deviceId={deviceId} threadId={threadId} onImage={openImage} questionRequestIds={questionRequestIds} agents={subAgents} onInspectDetails={inspectDetails} />}
-        ListHeaderComponent={history?.nextCursor ? <Pressable accessibilityRole="button" accessibilityLabel="加载更早消息" disabled={history.loading} onPress={loadEarlier} style={s.earlier}>{history.loading ? <ActivityIndicator size="small" color={c.accent} /> : <Text style={s.earlierText}>{Platform.OS === 'web' ? '加载更早消息' : '下拉加载更早消息'}</Text>}</Pressable> : null}
-        ListEmptyComponent={thread?.requests.length ? null : <View style={s.chatEmpty}><Terminal size={30} color={c.accent} /><Text style={s.chatEmptyTitle}>{threadId ? history?.loading ? '正在读取会话' : '开始对话' : view.devices.length ? '选择 PC Agent 和会话' : '等待 PC Agent 登录'}</Text><Text style={s.chatEmptySub}>{threadId ? '消息将在这里显示' : view.devices.length ? '从左侧选择要控制的 PC Agent' : '在 PC 上使用同一账号登录，即可在这里选择控制端'}</Text></View>}
-        ListFooterComponent={<View>{!!history?.error && <Text style={s.error}>{history.error}</Text>}{thread?.requests.map(request => <DrawerSwipeBlock key={request.id}><RequestPanel request={request} deviceId={deviceId} threadId={threadId} enabled={ready && !busy} send={async payload => { const result = await relay.sendCommand(deviceId, payload); if (result.status !== 'succeeded') throw new Error(result.code); }} /></DrawerSwipeBlock>)}</View>} /></ConversationViewport>
-      </MessageActionsProvider>
+      <View style={{ flex: 1, minHeight: 0 }}>
+        {messageStream}
+        {!wide && !drawerOpen && activity.banner && <ActivityBanner row={activity.banner} open={() => {
+          if (activity.banner) openActivity(activity.banner);
+          activity.dismissBanner();
+        }}/>}
+      </View>
       </DrawerSwipeArea>
       <View testID="composer-dock" style={[s.composerDock, wide && {maxWidth: 900, alignSelf: 'center'}]}>
         <JumpToBottom visible={showJumpToBottom} onPress={scrollToBottom}/>

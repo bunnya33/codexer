@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"github.com/gorilla/websocket"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 )
 
 const messageLimit = 8 * 1024 * 1024
+const snapshotChunkThreshold = 128 * 1024
 
 // A bounded writer prevents a slow consumer from retaining an unbounded event history.
 type Peer struct {
@@ -22,7 +25,9 @@ type Peer struct {
 	files, previews, projectFiles, resources bool
 	previewAssets                            bool
 	extendedThreads                          bool
+	snapshotChunks                           bool
 	projectedDevices                         map[string]bool
+	focusByDevice                            map[string]string // guarded by s.mu; absent = full, "" = summaries only
 	lastPong                                 atomic.Int64
 	queue                                    chan []byte
 	done                                     chan struct{}
@@ -83,9 +88,56 @@ func (p *Peer) readClosed(e error) {
 	}
 	p.close(code, reason, initiator)
 }
-func (p *Peer) Send(v any) bool { return p.sendBytes([]byte(js(v))) }
-func (p *Peer) sendBytes(b []byte) bool {
-	if len(b) > messageLimit {
+
+// Prepare once per broadcast variant. A large snapshot is encoded as a batch
+// only if at least one subscriber advertised chunk support.
+type outboundMessage struct {
+	data     []byte
+	snapshot M
+	batch    []byte
+}
+
+func prepareMessage(v any) outboundMessage {
+	m := outboundMessage{data: []byte(js(v))}
+	if msg, ok := v.(M); ok && len(m.data) > snapshotChunkThreshold && msg["type"] == "device.snapshot" {
+		m.snapshot = obj(msg["snapshot"])
+	}
+	return m
+}
+
+// Internal NDJSON keeps all parts in one queue slot. The single writer emits
+// each line as a separate WebSocket message, without interleaving later events.
+func encodeSnapshotBatch(snapshot M, size int) []byte {
+	var buf bytes.Buffer
+	threads := obj(snapshot["threads"])
+	buf.Grow(size + (len(threads)+2)*256)
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	write := func(kind string, message M) {
+		message["type"] = kind
+		for _, key := range []string{"deviceId", "epoch", "lastSeq"} {
+			message[key] = snapshot[key]
+		}
+		if err := encoder.Encode(message); err != nil {
+			panic(err)
+		}
+	}
+	head := maps.Clone(snapshot)
+	head["threads"] = M{}
+	write("sync.snapshot.begin", M{"snapshot": head, "threadCount": len(threads)})
+	for id, thread := range threads {
+		write("sync.snapshot.part", M{"threads": M{id: thread}})
+	}
+	write("sync.snapshot.end", M{})
+	return buf.Bytes()
+}
+
+func (p *Peer) Send(v any) bool {
+	m := prepareMessage(v)
+	return p.sendMessage(&m)
+}
+func (p *Peer) sendMessage(m *outboundMessage) bool {
+	if len(m.data) > messageLimit {
 		p.s.metrics.Inc("oversized", 1)
 		p.Close(1009, "payload-too-large")
 		return false
@@ -95,6 +147,16 @@ func (p *Peer) sendBytes(b []byte) bool {
 		return false
 	default:
 	}
+	b := m.data
+	frames, separators := 1, 0
+	if p.snapshotChunks && m.snapshot != nil {
+		if m.batch == nil {
+			m.batch = encodeSnapshotBatch(m.snapshot, len(m.data))
+		}
+		b = m.batch
+		frames = len(obj(m.snapshot["threads"])) + 2
+		separators = frames
+	}
 	if p.buffered.Add(int64(len(b))) > 16*1024*1024 {
 		p.buffered.Add(-int64(len(b)))
 		p.s.metrics.Inc("backpressure", 1)
@@ -103,8 +165,8 @@ func (p *Peer) sendBytes(b []byte) bool {
 	}
 	select {
 	case p.queue <- b:
-		p.s.metrics.Inc("sentMessages", 1)
-		p.s.metrics.Inc("sentBytes", int64(len(b)))
+		p.s.metrics.Inc("sentMessages", int64(frames))
+		p.s.metrics.Inc("sentBytes", int64(len(b)-separators))
 		return true
 	default:
 		p.buffered.Add(-int64(len(b)))
@@ -113,6 +175,23 @@ func (p *Peer) sendBytes(b []byte) bool {
 		return false
 	}
 }
+
+func (p *Peer) writeQueued(b []byte) error {
+	write := func(frame []byte) error {
+		_ = p.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		return p.ws.WriteMessage(websocket.TextMessage, frame)
+	}
+	if !p.snapshotChunks || len(b) == 0 || b[len(b)-1] != '\n' {
+		return write(b)
+	}
+	for line := range bytes.Lines(b) {
+		if err := write(line[:len(line)-1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Server) peer(w http.ResponseWriter, r *http.Request, p *Principal) *Peer {
 	up := websocket.Upgrader{CheckOrigin: s.originAllowed, ReadBufferSize: 4096, WriteBufferSize: 4096, EnableCompression: false}
 	ws, e := up.Upgrade(w, r, nil)
@@ -125,6 +204,7 @@ func (s *Server) peer(w http.ResponseWriter, r *http.Request, p *Principal) *Pee
 	}
 	peer := &Peer{s: s, ws: ws, principal: p, devices: map[string]bool{}, queue: make(chan []byte, 128), done: make(chan struct{}), connectionID: uuid(), connectedAt: now(), source: source}
 	peer.extendedThreads = r.URL.Query().Get("syncThreads") == "30"
+	peer.snapshotChunks = source == "client" && r.URL.Query().Get("syncChunks") == "1"
 	peer.projectedDevices = map[string]bool{}
 	peer.lastPong.Store(now())
 	ws.SetReadLimit(messageLimit)
@@ -143,8 +223,7 @@ func (s *Server) peer(w http.ResponseWriter, r *http.Request, p *Principal) *Pee
 			case <-peer.done:
 				return
 			case b := <-peer.queue:
-				_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
-				e := ws.WriteMessage(websocket.TextMessage, b)
+				e := peer.writeQueued(b)
 				peer.buffered.Add(-int64(len(b)))
 				if e != nil {
 					peer.close(1006, "write-error", "transport")
@@ -160,14 +239,50 @@ func (s *Server) Broadcast(device string, m any) {
 	defer s.metrics.Observe("broadcast", start, false)
 	s.mu.Lock()
 	targets := []*Peer{}
+	message, _ := m.(M)
+	isSnapshot, isEvent := message["type"] == "device.snapshot", message["type"] == "device.event"
+	var focused map[string][]*Peer
+	var changed string
+	if isEvent {
+		changed = str(obj(obj(obj(message["event"])["change"])["thread"])["id"])
+	}
 	for p := range s.clients {
-		if p.devices[device] {
-			targets = append(targets, p)
+		if !p.devices[device] {
+			continue
 		}
+		if focus, ok := p.focusByDevice[device]; ok && (isSnapshot || isEvent) {
+			// Only the client viewing this thread needs its full update.
+			// All other clients can share a single encoded summary event.
+			if isEvent && focus != changed {
+				focus = ""
+			}
+			if focused == nil {
+				focused = make(map[string][]*Peer)
+			}
+			focused[focus] = append(focused[focus], p)
+			continue
+		}
+		targets = append(targets, p)
 	}
 	s.mu.Unlock()
-	b := []byte(js(m))
-	var legacy []byte
+	for focus, peers := range focused {
+		var out outboundMessage
+		if isSnapshot {
+			out = prepareMessage(M{"type": "device.snapshot", "snapshot": focusedSnapshot(obj(message["snapshot"]), focus)})
+		} else {
+			out = prepareMessage(M{"type": "device.event", "event": focusedEvent(obj(message["event"]), focus)})
+		}
+		for _, p := range peers {
+			if p.sendMessage(&out) {
+				s.metrics.Inc("recipients", 1)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	encoded := prepareMessage(m)
+	var legacy outboundMessage
 	projecting := false
 	if message, ok := m.(M); ok {
 		hasLegacy := false
@@ -186,18 +301,18 @@ func (s *Server) Broadcast(device string, m any) {
 			count := num(s.Store.One("SELECT COUNT(*) AS total FROM snapshot_threads WHERE device_id=$1", device)["total"])
 			if count > defaultSyncThreads || wasProjected {
 				snapshot = s.Store.Snapshot(device)
-				preferred = str(obj(obj(obj(message["event"])["change"])["thread"])["id"])
+				preferred = changed
 			}
 		}
 		if snapshot != nil && (len(obj(snapshot["threads"])) > defaultSyncThreads || wasProjected) {
 			projecting = len(obj(snapshot["threads"])) > defaultSyncThreads
-			legacy = []byte(js(M{"type": "device.snapshot", "snapshot": legacySnapshot(snapshot, preferred)}))
+			legacy = prepareMessage(M{"type": "device.snapshot", "snapshot": legacySnapshot(snapshot, preferred)})
 		}
 	}
 	for _, p := range targets {
-		out := b
-		if legacy != nil && !p.extendedThreads {
-			out = legacy
+		out := &encoded
+		if legacy.data != nil && !p.extendedThreads {
+			out = &legacy
 			s.mu.Lock()
 			if p.projectedDevices == nil {
 				p.projectedDevices = map[string]bool{}
@@ -205,7 +320,7 @@ func (s *Server) Broadcast(device string, m any) {
 			p.projectedDevices[device] = projecting
 			s.mu.Unlock()
 		}
-		if p.sendBytes(out) {
+		if p.sendMessage(out) {
 			s.metrics.Inc("recipients", 1)
 		}
 	}
@@ -674,14 +789,27 @@ func (s *Server) clientSocket(w http.ResponseWriter, r *http.Request) {
 						s.mu.Unlock()
 						return
 					}
+					requested, focused := m["focusThreadId"]
+					focus, _ := requested.(string)
+					previous, wasFocused := p.focusByDevice[id]
+					changed := p.devices[id] && (wasFocused != focused || previous != focus)
 					p.devices[id] = true
+					if focused {
+						if p.focusByDevice == nil {
+							p.focusByDevice = make(map[string]string)
+						}
+						p.focusByDevice[id] = focus
+						delete(p.projectedDevices, id)
+					} else {
+						delete(p.focusByDevice, id)
+					}
 					s.mu.Unlock()
 					var events []M
 					replay := false
-					if m["epoch"] != nil && m["lastSeq"] != nil {
+					if !changed && m["epoch"] != nil && m["lastSeq"] != nil {
 						events, replay = s.Store.Replay(id, str(m["epoch"]), num(m["lastSeq"]))
 					}
-					if !p.extendedThreads {
+					if !focused && !p.extendedThreads {
 						replay = replay && legacyReplaySafe(snapshot, events)
 						s.mu.Lock()
 						replay = replay && !p.projectedDevices[id]
@@ -696,21 +824,32 @@ func (s *Server) clientSocket(w http.ResponseWriter, r *http.Request) {
 					if replay {
 						mode = "replay"
 					}
-					if !p.Send(M{"type": "sync.begin", "deviceId": id, "epoch": snapshot["epoch"], "lastSeq": snapshot["lastSeq"], "mode": mode}) {
+					begin := M{"type": "sync.begin", "deviceId": id, "epoch": snapshot["epoch"], "lastSeq": snapshot["lastSeq"], "mode": mode}
+					ready := M{"type": "sync.ready", "deviceId": id, "epoch": snapshot["epoch"], "lastSeq": snapshot["lastSeq"]}
+					if focused {
+						begin["focusThreadId"], ready["focusThreadId"] = requested, requested
+					}
+					if !p.Send(begin) {
 						return
 					}
 					if replay {
 						for _, v := range events {
+							if focused {
+								v = focusedEvent(v, focus)
+							}
 							if !p.Send(M{"type": "device.event", "event": v}) {
 								return
 							}
 						}
 					} else {
+						if focused {
+							snapshot = focusedSnapshot(snapshot, focus)
+						}
 						if !p.Send(M{"type": "device.snapshot", "snapshot": snapshot}) {
 							return
 						}
 					}
-					if !p.Send(M{"type": "sync.ready", "deviceId": id, "epoch": snapshot["epoch"], "lastSeq": snapshot["lastSeq"]}) {
+					if !p.Send(ready) {
 						return
 					}
 					p.Send(M{"type": "device.presence", "deviceId": id, "online": s.agent(id) != nil})
