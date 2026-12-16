@@ -126,6 +126,9 @@ func (s *Store) DisableUser(id, role, actor string) bool {
 	})
 	return ok
 }
+func (s *Store) EnableUser(id, role string) bool {
+	return s.One("UPDATE users SET revoked_at=NULL WHERE id=$1 AND role=$2 RETURNING id", id, role) != nil
+}
 func (s *Store) RevokeSessions(id string) {
 	s.Q("UPDATE publish_grants SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL", id, now())
 	s.Q("UPDATE publish_requests SET status='denied' WHERE user_id=$1 AND status='approved'", id)

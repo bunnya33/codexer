@@ -117,6 +117,10 @@ func (s *Server) routes() {
 	})
 	for path, role := range map[string]string{"/v1/users": "user", "/v1/admin/accounts": "admin"} {
 		path, role := path, role
+		notFound := "user-not-found-or-admin"
+		if role == "admin" {
+			notFound = "admin-not-found"
+		}
 		s.route("GET "+path, "admin", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 			result := M{"users": s.Store.Users(role)}
 			if role == "admin" {
@@ -131,13 +135,16 @@ func (s *Server) routes() {
 		s.route("DELETE "+path+"/{userId}", "admin", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 			id := r.PathValue("userId")
 			if !s.Store.DisableUser(id, role, p.ID) {
-				if role == "admin" {
-					fail(404, "admin-not-found")
-				}
-				fail(404, "user-not-found-or-admin")
+				fail(404, notFound)
 			}
 			s.CloseSessions(func(v *Principal) bool { return v.ID == id }, "account-disabled")
 			return M{"revoked": true}
+		})
+		s.route("PUT "+path+"/{userId}/enable", "admin", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
+			if !s.Store.EnableUser(r.PathValue("userId"), role) {
+				fail(404, notFound)
+			}
+			return M{"ok": true}
 		})
 		s.route("PUT "+path+"/{userId}/password", "admin", func(w http.ResponseWriter, r *http.Request, p *Principal) any {
 			id := r.PathValue("userId")

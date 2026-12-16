@@ -81,6 +81,7 @@ HTTP 错误体是 `{ "error": "code" }`。常见状态：`400 invalid-request`�
 | GET | `/v1/users` | 管理员 | `{users:[{id,name,role,created_at,revoked_at,login_enabled}]}` |
 | PUT | `/v1/users/:userId/password` | `{password}`，管理员 | `{reset:true}`；旧会话失效 |
 | DELETE | `/v1/users/:userId` | 管理员 | `{revoked:true}`；禁止禁用管理员 |
+| PUT | `/v1/users/:userId/enable` | 管理员，无需请求体 | `{ok:true}`，启用控制端账号。账号不存在或类型不符返回 `404 user-not-found-or-admin` |
 | GET | `/v1/devices` | 普通账号 | `{devices:[{id,name,platform,created_at,last_seen_at,online}]}` |
 | GET | `/v1/agent/:deviceId/session` | 该 PC 的 Agent 会话 | `{active:true,expiresAt,threadLimit}` |
 | DELETE | `/v1/devices/:deviceId` | 同账号 | `{revoked:true}`；撤销设备凭据，不清理同步数据 |
@@ -93,6 +94,8 @@ HTTP 错误体是 `{ "error": "code" }`。常见状态：`400 invalid-request`�
 | GET | `/v1/devices/:deviceId/commands/:commandId` | 无 | `{status,result}` |
 
 账号名称在同一类型中忽略大小写且唯一；密码为 12–128 字符。`/v1/users` 系列只操作控制端账号，不能重置管理员密码。installationId 为 PC 本地 UUID，同一账号下重新登录保持 deviceId，并撤销该安装的旧会话。旧用户和内容保留；管理员旧设备仍保留，但不可继续通过管理员身份控制，需要新建控制端账号后重新登录 PC。
+
+两个账号启用接口都只清除 `revoked_at`，保留原密码和账号数据。重复启用同类型账号也会成功，当前有效的会话不受影响。禁用时撤销的登录、票据、发布授权和微信绑定不会恢复。原来有密码的账号可使用原密码重新登录。
 
 ### 删除离线设备
 
@@ -109,6 +112,7 @@ HTTP 错误体是 `{ "error": "code" }`。常见状态：`400 invalid-request`�
 | GET/POST | `/v1/admin/accounts` | 列出/创建管理员；GET 返回 `{users,currentUserId}`，POST 接受 `{username,password}` |
 | PUT | `/v1/admin/accounts/:userId/password` | `{password}`，仅重置管理员；撤销旧登录 |
 | DELETE | `/v1/admin/accounts/:userId` | 禁用管理员；当前账号或最后一位有效管理员返回 `409 admin-disable-protected` |
+| PUT | `/v1/admin/accounts/:userId/enable` | 启用管理员，无需请求体，返回 `{ok:true}`。账号不存在或类型不符返回 `404 admin-not-found` |
 | GET | `/v1/admin/overview` | 账号总量/启用量、在线 PC、在线控制连接及进程运行秒数；不暴露会话内容 |
 | GET | `/v1/admin/metrics` | 管理员聚合性能指标：进程资源、排队、数据库、HTTP、事件、广播和清理；`Cache-Control: no-store`，见 [指标说明](relay-metrics.md) |
 | GET | `/v1/admin/system/resources` | 管理员资源面板快照，`Cache-Control: no-store`；整机/进程 CPU、内存与系统/数据分区空间，共享短时采样缓存，见 [指标说明](relay-metrics.md) |

@@ -63,6 +63,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
     codes['client-release-changed'] = '版本信息已变化，请关闭后刷新列表再修改';
     codes['client-upload-in-progress'] = '已有安装包正在上传、修改或删除，请稍后重试';
     Object.assign(codes, {
+      'user-not-found-or-admin': '找不到该控制端账号，请刷新账号列表。',
+      'admin-not-found': '找不到该管理员，请刷新账号列表。',
       'invalid-ota-package': '更新包格式不符。请选择发布脚本生成的热更新归档。',
       'invalid-ota-assets': '热更新资源的 SHA-256 校验失败。',
       'invalid-ota-signature': '签名校验失败，请重新生成热更新包。',
@@ -93,6 +95,7 @@ export const listAdmins = () => request<{users: Account[]; currentUserId: string
 export const createAccount = (username: string, password: string, role: Role = 'user') => request(accountsPath(role), 'POST', { username, password });
 export const resetPassword = (id: string, password: string, role: Role = 'user') => request(`${accountsPath(role)}/${encodeURIComponent(id)}/password`, 'PUT', { password });
 export const disableAccount = (id: string, role: Role = 'user') => request(`${accountsPath(role)}/${encodeURIComponent(id)}`, 'DELETE');
+export const enableAccount = (id: string, role: Role = 'user') => request(`${accountsPath(role)}/${encodeURIComponent(id)}/enable`, 'PUT');
 export const authSettings = () => request<AuthSettings>('/v1/admin/auth-settings');
 export const agentSettings = async (signal?:AbortSignal) => agentSettingsSchema.parse(await request('/v1/admin/agent-settings','GET',undefined,signal));
 export const saveAgentSettings = async (value:AgentSettings,signal?:AbortSignal) => agentSettingsSchema.parse(await request('/v1/admin/agent-settings','PUT',value,signal));

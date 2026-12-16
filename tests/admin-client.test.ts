@@ -22,6 +22,16 @@ it('restores the persisted admin login after a new page and keeps it on network 
   vi.mocked(fetch).mockResolvedValueOnce(new Response('{}',{status:401}));
   await expect(restored.restore()).rejects.toThrow('登录已失效'); expect(storage.size).toBe(0);
 });
+it('enables each account through its own administration route', async () => {
+  setup('admin');
+  const api = await import('../apps/admin/src/api.js');
+  await api.enableAccount('device owner', 'user');
+  await api.enableAccount('operator', 'admin');
+  expect(vi.mocked(fetch).mock.calls.map(([url, options]) => [url, options?.method])).toEqual([
+    ['/v1/users/device%20owner/enable', 'PUT'],
+    ['/v1/admin/accounts/operator/enable', 'PUT'],
+  ]);
+});
 it('loads and saves the admin timeout without requesting PC data', async () => {
   setup('admin'); const api = await import('../apps/admin/src/api.js');await api.login('admin','fake-password');
   await api.authSettings();await api.saveAuthSettings({idleTimeoutMinutes:60});await api.touchLogin();

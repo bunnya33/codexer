@@ -143,3 +143,31 @@ it("guards both account routes and keeps self/last-admin protection on the serve
     id: admin.id,
   });
 });
+
+it.each(["user", "admin"] as const)("re-enables a disabled %s without reviving old sessions", async role => {
+  const actor = await testAccount(store, "operator-" + role, "admin");
+  const target = await testAccount(store, "recover-" + role, role);
+  const path = role === "admin" ? "/v1/admin/accounts" : "/v1/users";
+  const wrongPath = role === "admin" ? "/v1/users" : "/v1/admin/accounts";
+  const login = () => app.inject({
+    method: "POST",
+    url: role === "admin" ? "/v1/admin/auth/login" : "/v1/auth/login",
+    payload: { username: target.name, password: testPassword },
+  });
+  const url = `${path}/${target.id}/enable`;
+  const enable = () => app.inject({ method: "PUT", url, headers: actor.headers });
+  expect((await app.inject({ method: "DELETE", url: `${path}/${target.id}`, headers: actor.headers })).statusCode).toBe(200);
+  expect((await app.inject({ method: "PUT", url, headers: user.headers })).statusCode).toBe(403);
+  expect((await app.inject({
+    method: "PUT", url: `${wrongPath}/${target.id}/enable`, headers: actor.headers,
+  })).statusCode).toBe(404);
+  expect((await login()).statusCode).toBe(401);
+  expect((await enable()).json()).toEqual({ ok: true });
+  const result = (await login()).json();
+  expect(result).toMatchObject({ userId: target.id, role });
+  expect((await enable()).statusCode).toBe(200);
+  expect(await store.sessionPrincipal(target.session)).toBeNull();
+  expect(await store.sessionPrincipal(result.session)).not.toBeNull();
+  const accounts = (await app.inject({ url: path, headers: actor.headers })).json().users;
+  expect(accounts).toContainEqual(expect.objectContaining({ id: target.id, revoked_at: null, login_enabled: true }));
+});
